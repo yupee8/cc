@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# File: __fle_v3.8.py
+# File: __fle_v3.9.py
 """
-__fle_v3.8.py - File List Editor v3.8
+__fle_v3.9.py - File List Editor v3.9
 An "Everything" (voidtools) style file list editor in Python.
 
-Run:      python __fle_v3.8.py            (or pythonw to hide the console)
-          python __fle_v3.8.py list.efu   (open a saved list in a tab)
+Run:      python __fle_v3.9.py            (or pythonw to hide the console)
+          python __fle_v3.9.py list.efu   (open a saved list in a tab)
 Needs:    Python 3.8+ with tkinter.
 Optional: pip install tkinterdnd2   (drag & drop; the app offers to install it)
 
@@ -31,6 +31,7 @@ The version after x.9 is (x+1).1: 1.9 -> 2.1, 2.9 -> 3.1 (never x.10 or x.0).
     words_to_squares.txt in the data folder, so it survives restarts). Add or delete lines, then Run
     (saves and runs) or Save (saves only). Every occurrence in the selected PDFs gets a Square whose
     Contents is the word (not case sensitive, part of a longer word counts). Words found nowhere are listed.
+    These squares are magenta, see-through, no border (the SQUARE_LOOK constant); no other command uses it.
 * Drag rows into other programs (Windows: copy only; to move files use Ctrl+X, Ctrl+V).
 * "T" button right of the search box: choose how see-through the window is.
 * "F" button next to Refresh: pick a ready-made pattern, then edit it.
@@ -90,10 +91,13 @@ COVER_SCRIPT = os.path.join(DATA_DIR, "Cover.ps1")
 HISTORY_FILE = os.path.join(DATA_DIR, "history.csv")
 PRESETS_FILE = os.path.join(DATA_DIR, "regex_presets.json")
 WORDS_FILE = os.path.join(DATA_DIR, "words_to_squares.txt")      # the saved list for Words to Squares
-VERSION = "3.8"
+VERSION = "3.9"
 EPOCH_DIFF = 11644473600       # seconds between 1601-01-01 and 1970-01-01 (FILETIME)
 EFU_HEADER = "Filename,Size,Date Modified,Date Created,Attributes"
-SQUARE_COLOR = (1, 0, 0)            # outline of the squares made by "Words to Squares" (r, g, b: 0-1)
+# look of the squares made by "Words to Squares" only (Acrobat's property names; width 0 = no border;
+# style S and border effect S / intensity 0 are the defaults, so there is nothing to write for them)
+SQUARE_LOOK = {"author": "magenta", "subject": "magenta", "opacity": 0.30499267578125, "width": 0,
+               "strokeColor": (1, 0, 1), "fillColor": (1, 0, 1)}
 
 # ----------------------------------------------------------------- dark palette
 BG, PANEL, HOVER = "#1e1f22", "#2b2d30", "#3a3c41"
@@ -1146,7 +1150,7 @@ def squares_for_words(path, words, backup=None):
     missing): already = hits that had a square with that Contents, missing = the words found nowhere.
     Not case sensitive; part of a longer word counts. Saved incrementally in place; `backup` is copied
     first, only when a square is added."""
-    fitz = load_fitz()
+    fitz, L = load_fitz(), SQUARE_LOOK
     doc = fitz.open(path)
     try:
         found, added, already = set(), 0, 0
@@ -1161,10 +1165,14 @@ def squares_for_words(path, words, backup=None):
                         already += 1
                         continue
                     a = page.add_rect_annot(r + (-1, -1, 1, 1))
-                    a.set_colors(stroke=SQUARE_COLOR)
-                    a.set_border(width=1)
-                    a.set_info(content=word)
+                    a.set_colors(stroke=L["strokeColor"], fill=L["fillColor"])
+                    a.set_border(width=L["width"], style="S")
+                    a.set_opacity(L["opacity"])
+                    a.set_info(content=word, title=L["author"], subject=L["subject"])
                     a.update()
+                    if not L["width"]:                               # width 0 = no border: PyMuPDF still strokes a hairline
+                        ap = int(doc.xref_get_key(a.xref, "AP/N")[1].split()[0])
+                        doc.update_stream(ap, doc.xref_stream(ap).replace(b"\nb\n", b"\nf\n"))   # b = fill+stroke -> f = fill only
                     marked.append((a.rect, word.casefold()))
                     added += 1
         if added:
