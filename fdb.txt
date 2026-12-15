@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-__fdb_v1.0.py - FLE DataBase v1.0
+__fdb_v1.2.py - FLE DataBase v1.2
 A CSV / JSON table viewer with the look, tabs and search of File List Editor.
 
 REVISION RULE: every revision shall increase the version inside the code (header,
@@ -9,33 +9,47 @@ The version after x.9 is (x+1).1: 1.9 -> 2.1, 2.9 -> 3.1 (never x.10 or x.0).
 
 * The first row of a CSV is the column titles. JSON: a list of objects, or a list of lists.
 * Each tab is one table. Open with Ctrl+O, the O button, drag & drop, or the command line.
+* Long text wraps inside the cell. Drag a title edge to resize (double-click fits the column).
 * Search matches any cell and shows the whole row:  PMS   a b (both)   a|b (either)
   !a (not)   "two words"   regex:^A\\d+   Column:text (e.g.  PMS:A1)
   The drop-down next to the search box limits the search to one column.
-* Click a column title to sort. F5 reloads, and a changed file reloads by itself.
-* Ctrl+C copies the selected rows (paste into Excel), Ctrl+Shift+C adds the titles,
-  Ctrl+S exports the rows that are shown. T = see-through window.
+  F button / Search menu: saved searches (searches.json).
+* Right-click a cell: copy, Open Folder / File / Link (when the cell holds a path), Highlight Cell.
+  Highlights are kept per file (highlights.json). Double-click a path cell to open it.
+* Click a title to sort. F5 reloads, and a changed file reloads by itself.
+* Edit a CSV: F2, Enter or double-click a cell (Enter keeps, Shift+Enter = new line, Esc cancels).
+  Right-click: Insert Row / Delete Row(s). Right-click a title: Rename Column. Ctrl+Z undoes.
+  Ctrl+S saves (the first save of a file first copies it to filedb_data/backups),
+  Ctrl+Shift+S exports the rows that are shown. JSON tables are read-only (Save As makes a CSV).
+* Ctrl+C copies the selected rows (paste into Excel), Ctrl+Shift+C adds the titles.
+  T = see-through window. Menu bar: File, Edit,
+  Search, View (Always on Top), Tab, Help > About.
 * history.csv in filedb_data records opened, exported and copied tables.
-Run:  python __fdb_v1.0.py [file.csv ...]
+Run:  python __fdb_v1.2.py [file.csv ...]
 """
 import csv
+import ctypes
+from bisect import bisect_left, bisect_right
 import json
 import importlib
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
 import tkinter as tk
 import tkinter.font as tkfont
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
-APP, VERSION = "FLE DataBase", "1.0"
+APP, VERSION = "FLE DataBase", "1.2"
 IS_WIN = sys.platform == "win32"
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "filedb_data")
 SESSION_FILE = os.path.join(DATA_DIR, "session.json")
 HISTORY_FILE = os.path.join(DATA_DIR, "history.csv")
-SHOW_LIMIT = 50000            # rows drawn at once; narrow the search to see the rest
+SHOW_LIMIT = 200000           # rows listed at once; narrow the search to see the rest
+SEARCHES_FILE = os.path.join(DATA_DIR, "searches.json")
+HL_FILE = os.path.join(DATA_DIR, "highlights.json")
 
 BG, PANEL, HOVER = "#1e1f22", "#2b2d30", "#3a3c41"
 FIELD, BORDER, FG, MUTED = "#26282b", "#43454a", "#dfe1e5", "#868a91"
@@ -57,6 +71,20 @@ def dark_titlebar(win):
             if ctypes.windll.dwmapi.DwmSetWindowAttribute(
                     hwnd, attr, ctypes.byref(val), ctypes.sizeof(val)) == 0:
                 break
+    except Exception:
+        pass
+
+
+def enable_dark_menus():
+    """Ask Windows 10/11 to draw native popup menus dark (best effort)."""
+    if not IS_WIN:
+        return
+    try:
+        ux = ctypes.WinDLL("uxtheme")
+        set_mode = ux[135]                       # SetPreferredAppMode
+        set_mode.argtypes, set_mode.restype = [ctypes.c_int], ctypes.c_int
+        set_mode(2)                              # ForceDark
+        ux[136]()                                # FlushMenuThemes
     except Exception:
         pass
 
@@ -276,6 +304,7 @@ def _text(v):
 def load_table(path):
     """-> (headers, rows) from a .csv / .json file."""
     if path.lower().endswith(".json"):
+        meta = {"kind": "json"}
         with open(path, encoding="utf-8-sig") as f:
             data = json.load(f)
         if isinstance(data, dict):                       # {"rows": [...]} -> the first list inside
@@ -289,19 +318,20 @@ def load_table(path):
     else:
         raw = open(path, "rb").read()
         try:
-            text = raw.decode("utf-8-sig")
+            text, enc = raw.decode("utf-8-sig"), "utf-8-sig"
         except UnicodeDecodeError:
-            text = raw.decode("cp1252", "replace")        # Excel's usual CSV encoding
+            text, enc = raw.decode("cp1252", "replace"), "cp1252"      # Excel's usual CSV encoding
         try:
             dialect = csv.Sniffer().sniff(text[:4096], delimiters=",;\t|")
         except csv.Error:
             dialect = csv.excel
+        meta = {"kind": "csv", "delim": dialect.delimiter, "enc": enc}
         rows = [r for r in csv.reader(text.splitlines(), dialect) if any(c.strip() for c in r)]
         heads, rows = (rows[0], rows[1:]) if rows else ([], [])
     width = max([len(heads)] + [len(r) for r in rows[:1000]] or [0])
     heads = [h.strip() or "Column %d" % (i + 1) for i, h in enumerate(heads)] + \
             ["Column %d" % (i + 1) for i in range(len(heads), width)]
-    return heads, [r + [""] * (len(heads) - len(r)) for r in rows]
+    return heads, [r + [""] * (len(heads) - len(r)) for r in rows], meta
 
 
 def _hit(c, test, row, blob):
@@ -349,15 +379,401 @@ def compile_query(text, heads, col=None):
     return ok
 
 
+HL_COLORS = (("Yellow", "#f2d95c"), ("Green", "#7fcf8a"), ("Orange", "#f0a860"),
+             ("Red", "#e07a7a"), ("Blue", "#7fb2f0"))
+ABOUT_PURPOSE = ("Opens CSV and JSON tables as tabs and filters them like Excel. Type in the search "
+                 "box and every matching row is shown with all of its columns, under the titles "
+                 "from the first row of your file.")
+ABOUT_SEARCH = ("space = AND     a|b = OR     !a = NOT     \"two words\"     regex:...     "
+                "Column:text     The drop-down limits the search to one column.")
+
+
+class Grid(tk.Canvas):
+    """The table: wrapped cells, a colour per cell, fixed titles (a Treeview cannot wrap text)."""
+
+    def __init__(self, parent, app, vsb, hsb):
+        super().__init__(parent, bg=BG, highlightthickness=0, bd=0, takefocus=1)
+        self.app, self.vsb, self.hsb, S = app, vsb, hsb, app.S
+        self.font, self.pad = app.font, S(6)
+        self.lh = self.font.metrics("linespace")
+        self.hh = self.lh + S(10)
+        sample = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 "
+        self.cw = self.font.measure(sample) / len(sample) * 1.3          # safe width of one character
+        self.heads, self.rows, self.view, self.widths, self.sort, self.hl = [], [], [], [], None, {}
+        self.sel, self.cur, self.anchor, self.drag = set(), None, 0, None
+        self.tops, self.lines, self.x, self.y, self.editor = [0], {}, 0, 0, None
+        for seq, fn in (("<Configure>", lambda e: (self._clamp(), self.draw())),
+                        ("<Button-1>", self._click), ("<B1-Motion>", self._move),
+                        ("<ButtonRelease-1>", self._release), ("<Double-1>", self._double),
+                        ("<Button-3>", self._right), ("<Motion>", self._hover),
+                        ("<MouseWheel>", lambda e: self._scroll_by(0, -1 if e.delta > 0 else 1)),
+                        ("<Shift-MouseWheel>", lambda e: self._scroll_by(-1 if e.delta > 0 else 1, 0)),
+                        ("<Button-4>", lambda e: self._scroll_by(0, -1)),
+                        ("<Button-5>", lambda e: self._scroll_by(0, 1)),
+                        ("<Up>", lambda e: self._key(-1)), ("<Down>", lambda e: self._key(1)),
+                        ("<Prior>", lambda e: self._key(-10)), ("<Next>", lambda e: self._key(10)),
+                        ("<Home>", lambda e: self._key(-10 ** 9)), ("<End>", lambda e: self._key(10 ** 9)),
+                        ("<Control-a>", self.select_all), ("<F2>", self._edit_cur), ("<Return>", self._edit_cur),
+                        ("<Delete>", lambda e: (self.app.delete_rows(), "break")[1]),
+                        ("<Control-z>", lambda e: (self.app.undo(), "break")[1])):
+            self.bind(seq, fn)
+
+    # ------------------------------------------------------- data and layout
+    def load(self, d, keep=False):
+        self.close_editor(False)
+        self.heads, self.rows, self.view = d.heads, d.rows, d.view[:SHOW_LIMIT]
+        self.widths, self.sort, self.hl = d.widths, d.sort, d.hl
+        self.sel &= set(self.view)
+        if not keep:
+            self.y = 0
+        self.layout()
+        self.draw()
+
+    def _wrap(self, text, avail):
+        """The lines of text inside avail pixels. The same lines are measured and drawn."""
+        key = (text, avail)
+        lines = self.lines.get(key)
+        if lines is None:
+            if len(text) * self.cw <= avail and "\n" not in text:
+                lines = [text]
+            else:
+                lines, m = [], self.font.measure
+                for para in text.split("\n"):
+                    line = ""
+                    for word in para.split(" "):
+                        if m(line + " " + word if line else word) <= avail:
+                            line = line + " " + word if line else word
+                            continue
+                        if line:
+                            lines.append(line)
+                        while m(word) > avail and len(word) > 1:       # a word wider than the column
+                            k = max(1, min(len(word) - 1, len(word) * avail // m(word)))
+                            lines.append(word[:k])
+                            word = word[k:]
+                        line = word
+                    lines.append(line)
+            if len(self.lines) > 300000:
+                self.lines.clear()
+            self.lines[key] = lines
+        return lines
+
+    def layout(self):
+        avails = [max(10, w - 2 * self.pad) for w in self.widths]
+        cw, tops, y = self.cw, [0], 0
+        for i in self.view:
+            n = 1
+            for c, t in enumerate(self.rows[i]):
+                if len(t) * cw > avails[c] or "\n" in t:
+                    n = max(n, len(self._wrap(t, avails[c])))
+            y += n * self.lh + self.pad
+            tops.append(y)
+        self.tops = tops
+        self._clamp()
+
+    def _clamp(self):
+        self.y = max(0, min(self.y, self.tops[-1] - (self.winfo_height() - self.hh)))
+        self.x = max(0, min(self.x, sum(self.widths) - self.winfo_width()))
+
+    def fit_all(self):
+        m = self.font.measure
+        for c, h in enumerate(self.heads):
+            w = max([m(h) + 20] + [m(self.rows[i][c][:120]) for i in self.view[:2000]]) + 2 * self.pad
+            self.widths[c] = min(w, self.app.S(600))
+        self.layout()
+        self.draw()
+
+    # ----------------------------------------------------------------- drawing
+    def draw(self):
+        self.delete("all")
+        W, H = self.winfo_width(), self.winfo_height()
+        if not self.heads or H < 5:
+            return
+        hh, y, x, pad, lh = self.hh, self.y, self.x, self.pad, self.lh
+        xs = [0]
+        for w in self.widths:
+            xs.append(xs[-1] + w)
+        k = max(0, bisect_right(self.tops, y) - 1)
+        while k < len(self.view) and self.tops[k] - y < H - hh:
+            r = self.view[k]
+            y0, y1 = hh + self.tops[k] - y, hh + self.tops[k + 1] - y
+            sel = r in self.sel
+            self.create_rectangle(0, y0, xs[-1] - x, y1, fill=SEL if sel else (STRIPE if k % 2 else BG), outline="")
+            for c, text in enumerate(self.rows[r]):
+                x0, x1 = xs[c] - x, xs[c + 1] - x
+                if x1 < 0 or x0 > W:
+                    continue
+                color = self.hl.get((r, c))
+                if color:
+                    self.create_rectangle(x0, y0, x1, y1, fill=color, outline="")
+                fg = "#111111" if color else ("#ffffff" if sel else FG)
+                for j, line in enumerate(self._wrap(text, max(10, x1 - x0 - 2 * pad)) if text else ()):
+                    self.create_text(x0 + pad, y0 + pad // 2 + j * lh, text=line, anchor="nw", fill=fg, font=self.font)
+                if self.cur == (r, c):
+                    self.create_rectangle(x0 + 1, y0 + 1, x1 - 1, y1 - 1, outline=ACCENT, width=2)
+            self.create_line(0, y1, xs[-1] - x, y1, fill=BORDER)
+            k += 1
+        for c in range(1, len(xs)):
+            self.create_line(xs[c] - x, hh, xs[c] - x, H, fill=BORDER)
+        self.create_rectangle(0, 0, W, hh, fill=PANEL, outline="")
+        for c, h in enumerate(self.heads):
+            x0, x1 = xs[c] - x, xs[c + 1] - x
+            if x1 < 0 or x0 > W:
+                continue
+            mark = (" \u25b2" if not self.sort[1] else " \u25bc") if self.sort and self.sort[0] == c else ""
+            self.create_text(x0 + pad, hh // 2, anchor="w", fill=FG, font=self.font,
+                             text=self.app.elide_right(h + mark, x1 - x0 - 2 * pad))
+            self.create_line(x1, 0, x1, hh, fill=BORDER)
+        self.create_line(0, hh, W, hh, fill=BORDER)
+        tot, tw = max(self.tops[-1], 1), max(xs[-1], 1)
+        self.vsb.set(y / tot, min(1.0, (y + H - hh) / tot))
+        self.hsb.set(x / tw, min(1.0, (x + W) / tw))
+
+    # --------------------------------------------------------------- scrolling
+    def yview(self, *a):
+        if a[0] == "moveto":
+            self.y = int(float(a[1]) * self.tops[-1])
+        else:
+            self.y += int(a[1]) * (self.winfo_height() - self.hh if a[2] == "pages" else self.lh * 3)
+        self._clamp()
+        self.draw()
+
+    def xview(self, *a):
+        if a[0] == "moveto":
+            self.x = int(float(a[1]) * sum(self.widths))
+        else:
+            self.x += int(a[1]) * (self.winfo_width() if a[2] == "pages" else 40)
+        self._clamp()
+        self.draw()
+
+    def _scroll_by(self, dx, dy):
+        self.x += dx * 60
+        self.y += dy * self.lh * 3
+        self._clamp()
+        self.draw()
+
+    # ------------------------------------------------------------------ mouse
+    def _col_at(self, px):
+        xx, acc = px + self.x, 0
+        for c, w in enumerate(self.widths):
+            acc += w
+            if xx < acc:
+                return c, acc - xx                     # the column and the distance to its right edge
+        return None, 0
+
+    def _cell_at(self, ev):
+        if ev.y < self.hh:
+            return None
+        k = bisect_right(self.tops, ev.y - self.hh + self.y) - 1
+        c, _ = self._col_at(ev.x)
+        return (k, c) if 0 <= k < len(self.view) and c is not None else None
+
+    def _edge(self, ev):
+        c, dist = self._col_at(ev.x)
+        return c if ev.y < self.hh and c is not None and dist <= 5 else None
+
+    def _hover(self, ev):
+        self.configure(cursor="sb_h_double_arrow" if self._edge(ev) is not None else "")
+
+    def _click(self, ev):
+        self.focus_set()
+        edge = self._edge(ev)
+        if edge is not None:
+            self.drag = (edge, ev.x, self.widths[edge])
+            return
+        if ev.y < self.hh:
+            c, _ = self._col_at(ev.x)
+            if c is not None:
+                self.app._sort_by(c)
+            return
+        hit = self._cell_at(ev)
+        if not hit:
+            return
+        k, c = hit
+        r = self.view[k]
+        if ev.state & 0x4:                             # Ctrl: add or remove one row
+            self.sel ^= {r}
+            self.anchor = k
+        elif ev.state & 0x1:                           # Shift: a range of rows
+            a, b = sorted((self.anchor, k))
+            self.sel = set(self.view[a:b + 1])
+        else:
+            self.sel, self.anchor = {r}, k
+        self.cur = (r, c)
+        self.draw()
+        self.app.on_select()
+
+    def _move(self, ev):
+        if self.drag:
+            c, x0, w0 = self.drag
+            self.widths[c] = max(self.app.S(40), w0 + ev.x - x0)
+            if len(self.view) <= 5000:
+                self.layout()
+            self.draw()
+
+    def _release(self, ev):
+        if self.drag:
+            self.drag = None
+            self.layout()
+            self.draw()
+            self.app._save_session()
+
+    def _double(self, ev):
+        edge = self._edge(ev)
+        if edge is not None:                           # double click on a title edge: fit that column
+            m = self.font.measure
+            w = max([m(self.heads[edge]) + 20] + [m(self.rows[i][edge][:120]) for i in self.view[:2000]])
+            self.widths[edge] = min(w + 2 * self.pad, self.app.S(600))
+            self.layout()
+            self.draw()
+        elif self._cell_at(ev):
+            k, c = self._cell_at(ev)
+            r = self.view[k]
+            if self.app.cell_target(self.rows[r][c]):      # a path or link opens, any other cell is edited
+                self.app.open_cell(r, c)
+            else:
+                self.edit(r, c)
+
+    def _right(self, ev):
+        self.focus_set()
+        if ev.y < self.hh:
+            c, _ = self._col_at(ev.x)
+            if c is not None:
+                self.app.header_menu(ev, c)
+            return
+        hit = self._cell_at(ev)
+        if not hit:
+            return
+        k, c = hit
+        r = self.view[k]
+        if r not in self.sel:
+            self.sel, self.anchor = {r}, k
+        self.cur = (r, c)
+        self.draw()
+        self.app.on_select()
+        self.app.cell_menu(ev, r, c)
+
+    # --------------------------------------------------------------- keyboard
+    def _key(self, step):
+        if self.view:
+            k = max(0, min(len(self.view) - 1, self.anchor + step)) if self.sel else 0
+            r = self.view[k]
+            self.sel, self.anchor, self.cur = {r}, k, (r, self.cur[1] if self.cur else 0)
+            self._see(k)
+            self.draw()
+            self.app.on_select()
+        return "break"
+
+    def _see(self, k, c=None):
+        vis = self.winfo_height() - self.hh
+        if self.tops[k] < self.y:
+            self.y = self.tops[k]
+        elif self.tops[k + 1] > self.y + vis:
+            self.y = self.tops[k + 1] - vis
+        if c is not None:
+            x0, w = sum(self.widths[:c]), self.widths[c]
+            if x0 < self.x:
+                self.x = x0
+            elif x0 + w > self.x + self.winfo_width():
+                self.x = x0 + w - self.winfo_width()
+        self._clamp()
+
+    def _edit_cur(self, ev=None):
+        if self.cur:
+            self.edit(*self.cur)
+        return "break"
+
+    def edit(self, r, c):
+        """Edit one cell in place: Enter keeps it, Shift+Enter is a new line, Esc cancels."""
+        d = self.app.doc
+        if d.readonly:
+            return self.app.flash("JSON tables are read-only: File > Save As makes a CSV you can edit")
+        if r not in self.view:
+            return
+        self.close_editor(False)
+        k = self.view.index(r)
+        self.sel, self.anchor, self.cur = {r}, k, (r, c)
+        self._see(k, c)
+        self.draw()
+        x0, w = sum(self.widths[:c]) - self.x, self.widths[c]
+        y0, h = self.hh + self.tops[k] - self.y, max(self.tops[k + 1] - self.tops[k], self.lh * 3 + self.pad)
+        t = self.editor = tk.Text(self, font=self.font, bg=FIELD, fg=FG, insertbackground=FG, wrap="word",
+                                  bd=0, highlightthickness=2, highlightcolor=ACCENT, highlightbackground=ACCENT,
+                                  padx=self.pad - 2, pady=self.pad // 2, selectbackground=SEL)
+        t.insert("1.0", d.rows[r][c])
+        t.place(x=x0, y=y0, width=w, height=h)
+        t.focus_set()
+        t.tag_add("sel", "1.0", "end-1c")
+        self._edit_at = (r, c)
+        t.bind("<Return>", lambda e: (self.close_editor(True), "break")[1])
+        t.bind("<Shift-Return>", lambda e: (t.insert("insert", "\n"), "break")[1])
+        t.bind("<Escape>", lambda e: (self.close_editor(False), "break")[1])
+        t.bind("<FocusOut>", lambda e: self.close_editor(True))
+
+    def close_editor(self, save):
+        t = self.editor
+        if t is None:
+            return
+        self.editor = None
+        value = t.get("1.0", "end-1c")
+        r, c = self._edit_at
+        t.destroy()
+        self.focus_set()
+        if save and value != self.app.doc.rows[r][c]:
+            self.app.set_cell(r, c, value)
+
+    def select_all(self, ev=None):
+        self.sel = set(self.view)
+        self.draw()
+        self.app.on_select()
+        return "break"
+
+
+class AboutDialog(tk.Toplevel):
+    def __init__(self, app):
+        super().__init__(app.root)
+        S = app.S
+        self.withdraw()
+        self.title("About")
+        self.configure(bg=BG)
+        self.resizable(False, False)
+        self.transient(app.root)
+        body = ttk.Frame(self, padding=(S(16), S(14), S(16), S(6)))
+        body.pack(fill="both", expand=True)
+        self._font = tkfont.Font(font="TkDefaultFont")
+        self._font.configure(size=13, weight="bold")
+        ttk.Label(body, text=APP, font=self._font).pack(anchor="w")
+        ttk.Label(body, text="Version %s" % VERSION, foreground=MUTED).pack(anchor="w")
+        ttk.Label(body, text="Coded by J.").pack(anchor="w", pady=(S(6), S(10)))
+        for head, text in (("PURPOSE", ABOUT_PURPOSE), ("SEARCH", ABOUT_SEARCH),
+                           ("DATA FOLDER", "Session, highlights, saved searches and history are stored in:\n" + DATA_DIR)):
+            ttk.Label(body, text=head, foreground=MUTED).pack(anchor="w")
+            ttk.Label(body, text=text, wraplength=S(460), justify="left").pack(anchor="w", pady=(0, S(10)))
+        bar = ttk.Frame(self, padding=(S(16), S(6), S(16), S(14)))
+        bar.pack(fill="x")
+        ttk.Button(bar, text="OK", command=self.destroy).pack(side="right")
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.update_idletasks()
+        r = app.root
+        self.geometry("+%d+%d" % (r.winfo_rootx() + (r.winfo_width() - self.winfo_width()) // 2,
+                                  r.winfo_rooty() + (r.winfo_height() - self.winfo_height()) // 3))
+        dark_titlebar(self)
+        self.deiconify()
+
+
 class Doc:
     def __init__(self, path):
         self.path, self.name, self.dirty = path, os.path.basename(path), False
         self.query, self.col, self.sort, self.mtime = "", 0, None, 0
         self.heads, self.rows, self.blobs, self.view = [], [], [], []
+        self.widths, self.hl = [], {}
+        self.meta, self.undo = {}, []
+
+    readonly = property(lambda s: s.meta.get("kind") != "csv")
 
     def load(self):
         self.mtime = os.path.getmtime(self.path)
-        self.heads, self.rows = load_table(self.path)
+        self.heads, self.rows, self.meta = load_table(self.path)
+        self.dirty, self.undo = False, []
         self.blobs = ["\t".join(r).lower() for r in self.rows]
 
 
@@ -367,14 +783,20 @@ class App:
         self.scale = max(1.0, root.winfo_fpixels("1i") / 96.0)
         self.font = tkfont.nametofont("TkDefaultFont")
         self.font.configure(size=9)
-        self.docs, self.doc, self._job, self._msg = [], None, None, None
+        self.docs, self.doc, self._job, self._msg, self._ctx, self._base = [], None, None, None, None, ""
+        self._setting, self._backed = False, set()
+        self.session = self._read_json(SESSION_FILE, {})
+        self.hl_store = self._read_json(HL_FILE, {})
+        self.glass_var = tk.IntVar(value=int(self.session.get("glass", 0)))
+        self.top_var = tk.BooleanVar(value=bool(self.session.get("on_top", False)))
         root.title("%s v%s" % (APP, VERSION))
         self._style()
         self._build()
-        session = self._read_session()
-        root.geometry(session.get("geometry", "1100x650"))
+        root.geometry(self.session.get("geometry", "1100x650"))
         dark_titlebar(root)
-        self.open_paths(paths or session.get("files", []), session.get("active", 0) if not paths else None)
+        self._set_glass()
+        self._set_top()
+        self.open_paths(paths or self.session.get("files", []), None if paths else self.session.get("active", 0))
         root.protocol("WM_DELETE_WINDOW", self.quit)
         root.after(2000, self._watch)
 
@@ -452,12 +874,20 @@ class App:
         st.configure("On.Icon.TButton", background=SEL)
         for k, v in (("background", PANEL), ("foreground", FG), ("selectBackground", SEL)):
             r.option_add("*TCombobox*Listbox." + k, v)
+        self.menubar = tk.Frame(r, bg=BG)
+        self.menubar.pack(fill="x")
         top = ttk.Frame(r)
         top.pack(fill="x", padx=S(6), pady=(S(5), S(3)))
         ttk.Button(top, text="O", style="Icon.TButton", width=2, command=self.open_dialog).pack(
             side="left", padx=(0, S(4)))
-        self.btn_glass = ttk.Button(top, text="T", style="Icon.TButton", width=2, command=self._glass_menu)
+        self.fbtn = ttk.Button(top, text="F", style="Icon.TButton", width=2, command=self._f_menu)
+        self.fbtn.pack(side="left", padx=(0, S(4)))
+        self.btn_glass = ttk.Button(top, text="T", style="Icon.TButton", width=2,
+                                    command=lambda: self._glass_pop.tk_popup(
+                                        self.btn_glass.winfo_rootx(),
+                                        self.btn_glass.winfo_rooty() + self.btn_glass.winfo_height()))
         self.btn_glass.pack(side="right", fill="y", padx=(S(4), 0))
+        self._glass_pop = self._glass_items(self._mk_menu())
         self.col_var = tk.StringVar(value="All columns")
         self.combo = ttk.Combobox(top, textvariable=self.col_var, state="readonly", width=20)
         self.combo.pack(side="right", padx=(S(4), 0))
@@ -470,39 +900,143 @@ class App:
         self.tabbar.pack(fill="x", padx=S(6))
         body = ttk.Frame(r)
         body.pack(fill="both", expand=True, padx=S(6), pady=(0, S(3)))
-        self.tree = ttk.Treeview(body, show="headings", selectmode="extended")
-        vsb = ttk.Scrollbar(body, orient="vertical", command=self.tree.yview)
-        hsb = ttk.Scrollbar(body, orient="horizontal", command=self.tree.xview)
-        self.tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
-        self.tree.grid(row=0, column=0, sticky="nsew")
+        vsb = ttk.Scrollbar(body, orient="vertical")
+        hsb = ttk.Scrollbar(body, orient="horizontal")
+        self.grid = Grid(body, self, vsb, hsb)
+        vsb.configure(command=self.grid.yview)
+        hsb.configure(command=self.grid.xview)
+        self.grid.grid(row=0, column=0, sticky="nsew")
         vsb.grid(row=0, column=1, sticky="ns")
         hsb.grid(row=1, column=0, sticky="ew")
         body.rowconfigure(0, weight=1)
         body.columnconfigure(0, weight=1)
-        self.tree.tag_configure("odd", background=STRIPE)
         self.lbl = ttk.Label(r, text="", foreground=MUTED, anchor="w", justify="left")
         self.lbl.pack(fill="x", padx=S(8), pady=(0, S(4)))
         self.lbl.bind("<Configure>", lambda e: self.lbl.configure(wraplength=max(e.width - S(4), S(50))))
-        self.menu = self._mk_menu()
-        for label, cmd in (("Copy Rows", self.copy_rows), ("Copy Rows with Titles", lambda: self.copy_rows(True)),
-                           ("Copy Cell", self.copy_cell), ("Copy Column (shown rows)", self.copy_column)):
-            self.menu.add_command(label=label, command=cmd)
-        self.tab_menu = self._mk_menu()
-        for label, cmd in (("Reload", self.reload), ("Copy File Path", self.copy_path),
-                           ("Open Containing Folder", self.reveal), ("Close", lambda: self.close_doc(self.doc))):
-            self.tab_menu.add_command(label=label, command=cmd)
-        t = self.tree
-        t.bind("<Button-3>", self._right)
-        t.bind("<Control-a>", lambda e: (t.selection_set(t.get_children()), "break")[1])
-        t.bind("<Control-c>", lambda e: (self.copy_rows(), "break")[1])
-        t.bind("<Control-C>", lambda e: (self.copy_rows(True), "break")[1])
-        for seq, fn in (("<Control-o>", self.open_dialog), ("<Control-w>", lambda: self.close_doc(self.doc)),
-                        ("<Control-f>", lambda: (self.entry.focus_set(), self.entry.select_range(0, "end"))),
-                        ("<F5>", self.reload), ("<Control-s>", self.export)):
+        self.tab_menu = self._fill_tab_menu(self._mk_menu())
+        self.grid.bind("<Control-c>", lambda e: (self.copy_rows(), "break")[1])
+        self.grid.bind("<Control-C>", lambda e: (self.copy_rows(True), "break")[1])
+        for seq, fn in (("<Control-o>", self.open_dialog), ("<Control-t>", self.new_tab),
+                        ("<Control-w>", lambda: self.close_doc(self.doc)), ("<Control-f>", self._find),
+                        ("<F5>", self.reload), ("<Control-s>", self.save), ("<Control-S>", self.export),
+                        ("<Control-Tab>", lambda: self.next_tab(1)),
+                        ("<Control-Shift-Tab>", lambda: self.next_tab(-1))):
             r.bind(seq, lambda e, fn=fn: (fn(), "break")[1])
         self.entry.bind("<Escape>", lambda e: self.q.set(""))
+        self._menus()
         if self.dnd:
             self._register_drop(r)
+
+    def _menus(self):
+        def top_menu(label):
+            lb = tk.Label(self.menubar, text=label, bg=BG, fg=FG, font=self.font,
+                          padx=self.S(9), pady=self.S(3))
+            lb.pack(side="left")
+            menu = self._mk_menu(lb)
+            state = {"open": False}
+
+            def paint(kind):
+                lb.configure(bg={"normal": BG, "hover": HOVER, "open": SEL}[kind])
+
+            def closed(_ev=None):
+                if state["open"]:
+                    state["open"] = False
+                    try:
+                        inside = lb.winfo_containing(*lb.winfo_pointerxy()) is lb
+                    except (KeyError, tk.TclError):
+                        inside = False
+                    paint("hover" if inside else "normal")
+
+            def popup(_ev=None):
+                state["open"] = True
+                paint("open")                  # stays highlighted while the menu is open
+                lb.update_idletasks()
+                try:
+                    menu.tk_popup(lb.winfo_rootx(), lb.winfo_rooty() + lb.winfo_height())
+                finally:
+                    menu.grab_release()
+                    if IS_WIN:                 # on Windows tk_popup blocks until the menu closes
+                        closed()
+
+            lb.bind("<Enter>", lambda e: None if state["open"] else paint("hover"))
+            lb.bind("<Leave>", lambda e: None if state["open"] else paint("normal"))
+            lb.bind("<Button-1>", popup)
+            menu.bind("<Unmap>", closed)
+            return menu
+
+        m = top_menu("File")
+        m.add_command(label="Open Table\u2026", accelerator="Ctrl+O", command=self.open_dialog)
+        m.add_command(label="Reload", accelerator="F5", command=self.reload)
+        m.add_command(label="Save", accelerator="Ctrl+S", command=self.save)
+        m.add_command(label="Save As\u2026", command=lambda: self.save(True))
+        m.add_command(label="Export Shown Rows\u2026", accelerator="Ctrl+Shift+S", command=self.export)
+        m.add_separator()
+        m.add_command(label="Open History File", command=self.open_history)
+        m.add_command(label="Open Data Folder", command=lambda: (os.makedirs(DATA_DIR, exist_ok=True),
+                                                                  self.open_target(DATA_DIR)))
+        m.add_separator()
+        m.add_command(label="Exit", command=self.quit)
+        m = top_menu("Edit")
+        m.add_command(label="Undo", accelerator="Ctrl+Z", command=self.undo)
+        m.add_command(label="Edit Cell", accelerator="F2", command=lambda: self.grid._edit_cur())
+        m.add_command(label="Insert Row Above", command=lambda: self.insert_row(False))
+        m.add_command(label="Insert Row Below", command=lambda: self.insert_row(True))
+        m.add_command(label="Delete Row(s)", accelerator="Del", command=self.delete_rows)
+        m.add_separator()
+        m.add_command(label="Copy Row(s)", accelerator="Ctrl+C", command=self.copy_rows)
+        m.add_command(label="Copy Row(s) with Titles", accelerator="Ctrl+Shift+C", command=lambda: self.copy_rows(True))
+        m.add_command(label="Copy Cell", command=self.copy_cell)
+        m.add_command(label="Copy Column (shown rows)", command=self.copy_column)
+        m.add_separator()
+        m.add_command(label="Select All Rows", accelerator="Ctrl+A", command=self.grid.select_all)
+        m.add_command(label="Open Path in Cell", command=lambda: self.grid.cur and self.open_cell(*self.grid.cur))
+        m = top_menu("Search")
+        m.add_command(label="Find", accelerator="Ctrl+F", command=self._find)
+        m.add_command(label="Clear Search", accelerator="Esc", command=lambda: self.q.set(""))
+        m.add_separator()
+        sub = self._mk_menu(m)
+        sub.configure(postcommand=lambda: self._fill_saved(sub))
+        m.add_cascade(label="Saved Searches", menu=sub)
+        m = top_menu("View")
+        m.add_checkbutton(label="Always on Top", variable=self.top_var, command=self._set_top)
+        m.add_cascade(label="Transparency", menu=self._glass_items(self._mk_menu(m)))
+        m.add_command(label="Fit All Columns", command=self.grid.fit_all)
+        m.add_command(label="Clear Highlights (this table)", command=self.clear_highlights)
+        self._fill_tab_menu(top_menu("Tab"))
+        top_menu("Help").add_command(label="About", command=lambda: AboutDialog(self))
+
+    def _fill_tab_menu(self, m):
+        m.add_command(label="New Tab", accelerator="Ctrl+T", command=self.new_tab)
+        m.add_command(label="Close Tab", accelerator="Ctrl+W", command=lambda: self.close_doc(self.doc))
+        m.add_command(label="Close Others", command=self.close_others)
+        m.add_command(label="Close All", command=self.close_all)
+        m.add_separator()
+        m.add_command(label="Reload Tab", accelerator="F5", command=self.reload)
+        m.add_command(label="Copy File Path", command=self.copy_path)
+        m.add_command(label="Open Containing Folder", command=lambda: self.doc and self.reveal(self.doc.path))
+        m.add_separator()
+        m.add_command(label="Next Tab", accelerator="Ctrl+Tab", command=lambda: self.next_tab(1))
+        m.add_command(label="Previous Tab", accelerator="Ctrl+Shift+Tab", command=lambda: self.next_tab(-1))
+        return m
+
+    def _glass_items(self, menu):
+        for pct in [0] + list(range(90, 0, -10)):
+            menu.add_radiobutton(label="%d%%" % pct if pct else "Off (solid)", value=pct,
+                                 variable=self.glass_var, command=self._set_glass)
+        return menu
+
+    def _set_glass(self):
+        pct = self.glass_var.get()
+        self.root.attributes("-alpha", 1.0 - pct / 100.0)
+        self.btn_glass.configure(style="On.Icon.TButton" if pct else "Icon.TButton")
+        self._save_session()
+
+    def _set_top(self):
+        try:
+            self.root.attributes("-topmost", bool(self.top_var.get()))
+        except tk.TclError:
+            pass
+        self._save_session()
 
     def _register_drop(self, w):
         try:
@@ -513,11 +1047,14 @@ class App:
         for c in w.winfo_children():
             self._register_drop(c)
 
-    # ------------------------------------------------------------- tables
+    def _find(self):
+        self.entry.focus_set()
+        self.entry.select_range(0, "end")
+
+    # ----------------------------------------------------------------- tables
     def open_dialog(self):
-        paths = filedialog.askopenfilenames(title="Open table", filetypes=[
-            ("Tables", "*.csv *.json *.tsv *.txt"), ("All files", "*.*")])
-        self.open_paths(paths)
+        self.open_paths(filedialog.askopenfilenames(title="Open table", filetypes=[
+            ("Tables", "*.csv *.json *.tsv *.txt"), ("All files", "*.*")]))
 
     def new_tab(self):
         self.open_dialog()
@@ -538,6 +1075,8 @@ class App:
             except Exception as ex:
                 messagebox.showerror(APP, "Cannot read %s\n\n%s" % (p, ex), parent=self.root)
                 continue
+            d.widths = list(self.session.get("widths", {}).get(p, []))
+            d.hl = {tuple(int(n) for n in k.split(",")): v for k, v in self.hl_store.get(p, {}).items()}
             self.docs.append(d)
             last = d
             self.log("Open", p, "%d rows, %d columns" % (len(d.rows), len(d.heads)))
@@ -551,10 +1090,10 @@ class App:
     def switch_to(self, doc, force=False):
         self.doc = doc
         self.tabbar.redraw()
-        t = self.tree
-        t.delete(*t.get_children())
+        g = self.grid
         if not doc:
-            t.configure(columns=())
+            g.heads, g.rows, g.view, g.widths, g.tops, g.sel, g.cur = [], [], [], [], [0], set(), None
+            g.draw()
             self.combo.configure(values=["All columns"])
             self.col_var.set("All columns")
             self.lbl.configure(text="Open a CSV or JSON file: Ctrl+O, the O button, or drop it here")
@@ -564,20 +1103,35 @@ class App:
         self._setting = True
         self.q.set(doc.query)
         self._setting = False
-        t.configure(columns=[str(i) for i in range(len(doc.heads))])
-        sample = doc.rows[:300]
-        for i, h in enumerate(doc.heads):
-            width = max([self.font.measure(h) + self.S(28)] + [self.font.measure(r[i][:60]) + self.S(14) for r in sample])
-            t.column(str(i), width=min(width, self.S(380)), minwidth=self.S(50), stretch=False)
+        if len(doc.widths) != len(doc.heads):
+            sample, m, S = doc.rows[:300], self.font.measure, self.S
+            doc.widths = [min(max([m(h) + S(28)] + [m(r[i][:60]) + S(14) for r in sample]), S(380))
+                          for i, h in enumerate(doc.heads)]
+        g.sel, g.cur = set(), None
         self.apply()
         self._save_session()
 
     def close_doc(self, doc):
-        if doc not in self.docs:
+        if doc not in self.docs or not self._confirm_close(doc):
             return
         i = self.docs.index(doc)
         self.docs.remove(doc)
         self.switch_to(self.docs[min(i, len(self.docs) - 1)] if self.docs else None)
+
+    def close_others(self):
+        if self.doc and all(self._confirm_close(d) for d in [x for x in self.docs if x is not self.doc]):
+            self.docs[:] = [self.doc]
+            self.switch_to(self.doc)
+
+    def close_all(self):
+        if all(self._confirm_close(d) for d in list(self.docs)):
+            self.docs.clear()
+            self.switch_to(None)
+
+    def next_tab(self, step):
+        if self.docs:
+            i = self.docs.index(self.doc) if self.doc in self.docs else -1
+            self.switch_to(self.docs[(i + step) % len(self.docs)])
 
     def show_tab_menu(self, doc, ev):
         self.switch_to(doc)
@@ -585,30 +1139,34 @@ class App:
 
     def reload(self):
         d = self.doc
-        if not d:
+        if not d or (d.dirty and not messagebox.askyesno(APP, "Discard your changes to %s and reload it?" % d.name, parent=self.root)):
             return
         try:
             d.load()
         except Exception as ex:
             return self.flash("Cannot reload: %s" % ex)
+        if len(d.widths) != len(d.heads):
+            d.widths = []
         self.switch_to(d)
         self.flash("Reloaded %s" % d.name)
 
     def _watch(self):
         d = self.doc
         try:
-            if d and os.path.getmtime(d.path) != d.mtime:
+            if d and not d.dirty and os.path.getmtime(d.path) != d.mtime:
                 time.sleep(0.3)                                  # let the writer finish
                 d.load()
+                if len(d.widths) != len(d.heads):
+                    d.widths = []
                 self.switch_to(d)
                 self.flash("%s changed on disk and was reloaded" % d.name)
         except Exception:
             pass
         self.root.after(2000, self._watch)
 
-    # ----------------------------------------------------- search, sort, draw
+    # ------------------------------------------------------- search, sort, draw
     def _typed(self):
-        if getattr(self, "_setting", False) or not self.doc:
+        if self._setting or not self.doc:
             return
         self.doc.query = self.q.get()
         self.doc.col = self.combo.current() if self.combo.current() > 0 else 0
@@ -616,9 +1174,9 @@ class App:
             self.root.after_cancel(self._job)
         self._job = self.root.after(120, self.apply)
 
-    def apply(self):
+    def apply(self, keep=False):
         self._job = None
-        d, t = self.doc, self.tree
+        d = self.doc
         if not d:
             return
         ok = compile_query(d.query, d.heads, d.col - 1 if d.col else None)
@@ -626,16 +1184,15 @@ class App:
         if d.sort:
             col, rev = d.sort
             d.view.sort(key=lambda i: self._key(d.rows[i][col]), reverse=rev)
-        for i, h in enumerate(d.heads):
-            mark = (" \u25b2" if not d.sort[1] else " \u25bc") if d.sort and d.sort[0] == i else ""
-            t.heading(str(i), text=h + mark, command=lambda i=i: self._sort_by(i))
-        t.delete(*t.get_children())
-        for n, i in enumerate(d.view[:SHOW_LIMIT]):
-            t.insert("", "end", iid=str(i), values=d.rows[i], tags=("odd",) if n % 2 else ())
+        self.grid.load(d, keep)
         more = "  (first %d shown, narrow the search)" % SHOW_LIMIT if len(d.view) > SHOW_LIMIT else ""
         self._base = "%d of %d rows%s     %s" % (len(d.view), len(d.rows), more, d.path)
+        self.on_select()
+
+    def on_select(self):
+        n = len(self.grid.sel)
         if self._msg is None:
-            self.lbl.configure(text=self._base)
+            self.lbl.configure(text=self._base + ("     |     %d selected" % n if n > 1 else ""))
 
     @staticmethod
     def _key(v):
@@ -658,15 +1215,16 @@ class App:
     def _unflash(self):
         self._msg = None
         if self.doc:
-            self.lbl.configure(text=self._base)
+            self.on_select()
 
-    # ----------------------------------------------------------------- copy
+    # ---------------------------------------------------- copy, paths, colours
     def _clip(self, text):
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
 
     def _selected(self):
-        return [self.doc.rows[int(i)] for i in self.tree.selection()] if self.doc else []
+        d = self.doc
+        return [d.rows[r] for r in d.view if r in self.grid.sel] if d else []
 
     def copy_rows(self, titles=False):
         rows = self._selected()
@@ -678,30 +1236,117 @@ class App:
         self.log("Copy rows", self.doc.path, "%d row(s)" % len(rows))
         self.flash("Copied %d row(s)" % len(rows))
 
-    def _right(self, ev):
-        iid = self.tree.identify_row(ev.y)
-        if iid and iid not in self.tree.selection():
-            self.tree.selection_set(iid)
-        self._cell_col = self.tree.identify_column(ev.x)
-        self.menu.tk_popup(ev.x_root, ev.y_root)
-
     def copy_cell(self):
-        sel = self.tree.selection()
-        if sel and getattr(self, "_cell_col", None):
-            self._clip(self.doc.rows[int(sel[0])][int(self._cell_col[1:]) - 1])
+        if self.doc and self.grid.cur:
+            r, c = self.grid.cur
+            self._clip(self.doc.rows[r][c])
 
     def copy_column(self):
-        if self.doc and getattr(self, "_cell_col", None):
-            c = int(self._cell_col[1:]) - 1
+        if self.doc and self.grid.cur:
+            c = self.grid.cur[1]
             self._clip("\n".join(self.doc.rows[i][c] for i in self.doc.view))
 
     def copy_path(self):
         if self.doc:
             self._clip(self.doc.path)
 
-    def reveal(self):
-        if self.doc and IS_WIN:
-            subprocess.Popen(["explorer", "/select,", self.doc.path])
+    def cell_target(self, text):
+        """('folder' | 'file' | 'link', path) when the cell holds an existing path or a web link."""
+        t = text.strip().strip("\"'").strip()
+        if not t:
+            return None
+        if re.match(r"(?i)https?://", t):
+            return "link", t
+        if t.lower().startswith("file:///"):
+            t = t[8:] if IS_WIN else t[7:]
+        t = os.path.expandvars(t)
+        if not os.path.isabs(t) and self.doc:                  # relative to the table's own folder
+            t = os.path.join(os.path.dirname(self.doc.path), t)
+        try:
+            if os.path.isdir(t):
+                return "folder", os.path.normpath(t)
+            if os.path.isfile(t):
+                return "file", os.path.normpath(t)
+        except OSError:
+            pass
+        return None
+
+    def open_target(self, target):
+        try:
+            if IS_WIN:
+                os.startfile(target)
+            else:
+                subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", target])
+        except Exception as ex:
+            self.flash("Cannot open: %s" % ex)
+
+    def reveal(self, path):
+        if IS_WIN:
+            subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+        else:
+            self.open_target(os.path.dirname(path))
+
+    def open_cell(self, r, c):
+        found = self.cell_target(self.doc.rows[r][c])
+        if found:
+            self.open_target(found[1])
+            self.log("Open path", found[1], self.doc.name)
+
+    def cell_menu(self, ev, r, c):
+        if self._ctx:
+            self._ctx.destroy()
+        m = self._ctx = self._mk_menu()
+        kind, target = self.cell_target(self.doc.rows[r][c]) or (None, None)
+        m.add_command(label="Copy Cell", command=self.copy_cell)
+        m.add_command(label="Copy Row(s)", accelerator="Ctrl+C", command=self.copy_rows)
+        m.add_command(label="Copy Row(s) with Titles", accelerator="Ctrl+Shift+C", command=lambda: self.copy_rows(True))
+        m.add_command(label="Copy Column (shown rows)", command=self.copy_column)
+        m.add_separator()
+        m.add_command(label="Edit Cell", accelerator="F2", command=lambda: self.grid.edit(r, c))
+        m.add_command(label="Insert Row Above", command=lambda: self.insert_row(False))
+        m.add_command(label="Insert Row Below", command=lambda: self.insert_row(True))
+        m.add_command(label="Delete Row(s)", accelerator="Del", command=self.delete_rows)
+        m.add_separator()
+        m.add_command(label={"folder": "Open Folder", "file": "Open File", "link": "Open Link"}.get(kind, "Open Path"),
+                      command=lambda: self.open_cell(r, c), state="normal" if kind else "disabled")
+        if kind == "file":
+            m.add_command(label="Show in Folder", command=lambda: self.reveal(target))
+        m.add_separator()
+        sub = self._mk_menu(m)
+        for name, color in HL_COLORS:
+            sub.add_command(label=name, background=color, foreground="#111111", activebackground=color,
+                            activeforeground="#000000", command=lambda col=color: self.highlight(col))
+        sub.add_separator()
+        sub.add_command(label="Clear Highlight", command=lambda: self.highlight(None))
+        m.add_cascade(label="Highlight Cell", menu=sub)
+        m.tk_popup(ev.x_root, ev.y_root)
+
+    def highlight(self, color):
+        d, g = self.doc, self.grid
+        if not d or not g.cur:
+            return
+        r, c = g.cur
+        for row in (g.sel if r in g.sel else {r}):         # the same column of every selected row
+            if color:
+                d.hl[(row, c)] = color
+            else:
+                d.hl.pop((row, c), None)
+        self._save_highlights()
+        g.draw()
+
+    def clear_highlights(self):
+        d = self.doc
+        if d and d.hl and messagebox.askyesno(APP, "Remove every highlight in %s?" % d.name, parent=self.root):
+            d.hl.clear()
+            self._save_highlights()
+            self.grid.draw()
+
+    def _save_highlights(self):
+        d = self.doc
+        self.hl_store[d.path] = {"%d,%d" % k: v for k, v in d.hl.items()}
+        if not d.hl:
+            del self.hl_store[d.path]
+        self._write_json(HL_FILE, self.hl_store)
 
     def export(self):
         d = self.doc
@@ -718,22 +1363,217 @@ class App:
             self.log("Export", path, "%d row(s) from %s" % (len(d.view), d.name))
             self.flash("Exported %d row(s)" % len(d.view))
 
-    # --------------------------------------------------------- misc and state
-    def _glass_menu(self):
-        m = getattr(self, "_glass_pop", None)
-        if m is None:
-            m = self._glass_pop = self._mk_menu()
-            self.glass_var = tk.IntVar(value=0)
-            for pct in [0] + list(range(90, 0, -10)):
-                m.add_radiobutton(label="%d%%" % pct if pct else "Off (solid)", value=pct,
-                                  variable=self.glass_var, command=self._set_glass)
-        b = self.btn_glass
-        m.tk_popup(b.winfo_rootx(), b.winfo_rooty() + b.winfo_height())
+    # ----------------------------------------------------- editing and saving
+    @staticmethod
+    def _blob(row):
+        return "\t".join(row).lower()
 
-    def _set_glass(self):
-        pct = self.glass_var.get()
-        self.root.attributes("-alpha", 1.0 - pct / 100.0)
-        self.btn_glass.configure(style="On.Icon.TButton" if pct else "Icon.TButton")
+    def _edited(self, keep=True):
+        self.doc.dirty = True
+        self.tabbar.redraw()
+        self.apply(keep)
+
+    def set_cell(self, r, c, value):
+        d = self.doc
+        d.undo.append(("cell", r, c, d.rows[r][c]))
+        d.rows[r][c] = value
+        d.blobs[r] = self._blob(d.rows[r])
+        self._edited()
+
+    def _insert_at(self, at, row, hl=None):
+        d = self.doc
+        d.hl = {((r + 1 if r >= at else r), c): v for (r, c), v in d.hl.items()}
+        d.rows.insert(at, row)
+        d.blobs.insert(at, self._blob(row))
+        for c, v in (hl or {}).items():
+            d.hl[(at, c)] = v
+
+    def _remove_rows(self, rows):
+        """Take rows out (original numbers). Returns [(number, row, highlights)] lowest first."""
+        d = self.doc
+        gone = sorted(set(rows))
+        gs = set(gone)
+        saved = [(r, d.rows[r], {c: v for (rr, c), v in d.hl.items() if rr == r}) for r in gone]
+        d.hl = {(r - bisect_left(gone, r), c): v for (r, c), v in d.hl.items() if r not in gs}
+        for r in reversed(gone):
+            del d.rows[r]
+            del d.blobs[r]
+        return saved
+
+    def insert_row(self, below=True):
+        d, g = self.doc, self.grid
+        if not d:
+            return
+        if d.readonly:
+            return self.flash("JSON tables are read-only: File > Save As makes a CSV you can edit")
+        if d.query:                                     # a blank row would not match the search
+            self._setting = True
+            self.q.set("")
+            self._setting, d.query = False, ""
+        col = g.cur[1] if g.cur else 0
+        at = len(d.rows) if not g.cur else g.cur[0] + (1 if below else 0)
+        self._insert_at(at, [""] * len(d.heads))
+        d.undo.append(("insert", at))
+        g.cur, g.sel = (at, col), {at}
+        self._edited(False)
+        self._save_highlights()
+        if at in g.view:
+            g.edit(at, col)
+
+    def delete_rows(self):
+        d, g = self.doc, self.grid
+        if not d or not g.sel:
+            return
+        if d.readonly:
+            return self.flash("JSON tables are read-only: File > Save As makes a CSV you can edit")
+        g.close_editor(False)
+        saved = self._remove_rows(g.sel)
+        d.undo.append(("delete", saved))
+        g.sel, g.cur = set(), None
+        self._edited()
+        self._save_highlights()
+        self.flash("Deleted %d row(s). Ctrl+Z undoes it." % len(saved))
+
+    def undo(self):
+        d, g = self.doc, self.grid
+        if not d or not d.undo:
+            return self.flash("Nothing to undo")
+        g.close_editor(False)
+        op = d.undo.pop()
+        if op[0] == "cell":
+            d.rows[op[1]][op[2]] = op[3]
+            d.blobs[op[1]] = self._blob(d.rows[op[1]])
+        elif op[0] == "head":
+            d.heads[op[1]] = op[2]
+            self.combo.configure(values=["All columns"] + d.heads)
+            self.col_var.set(d.heads[d.col - 1] if d.col else "All columns")
+        elif op[0] == "insert":
+            self._remove_rows([op[1]])
+        else:                                           # put deleted rows back, lowest first
+            for r, row, hl in op[1]:
+                self._insert_at(r, row, hl)
+        g.sel, g.cur = set(), None
+        self._edited()
+        self._save_highlights()
+
+    def header_menu(self, ev, c):
+        if self._ctx:
+            self._ctx.destroy()
+        m = self._ctx = self._mk_menu()
+        m.add_command(label="Rename Column\u2026", command=lambda: self.rename_column(c))
+        m.tk_popup(ev.x_root, ev.y_root)
+
+    def rename_column(self, c):
+        d = self.doc
+        if d.readonly:
+            return self.flash("JSON tables are read-only: File > Save As makes a CSV you can edit")
+        name = simpledialog.askstring(APP, "New title for this column:", initialvalue=d.heads[c], parent=self.root)
+        if name and name.strip() and name.strip() != d.heads[c]:
+            d.undo.append(("head", c, d.heads[c]))
+            d.heads[c] = name.strip()
+            self.combo.configure(values=["All columns"] + d.heads)
+            self.col_var.set(d.heads[d.col - 1] if d.col else "All columns")
+            self._edited()
+
+    def _backup(self, path):
+        """The first save of a file in this session keeps a copy of it (never skipped)."""
+        key = os.path.normcase(path)
+        if key not in self._backed and os.path.exists(path):
+            folder = os.path.join(DATA_DIR, "backups")
+            os.makedirs(folder, exist_ok=True)
+            shutil.copy2(path, os.path.join(folder, time.strftime("%Y%m%d_%H%M%S_") + os.path.basename(path)))
+            self._backed.add(key)
+
+    def save(self, as_new=False):
+        """Write the table back as CSV. True = saved."""
+        d = self.doc
+        if not d:
+            return False
+        self.grid.close_editor(True)
+        path = d.path
+        if as_new or d.readonly:
+            path = filedialog.asksaveasfilename(parent=self.root, defaultextension=".csv", title="Save as CSV",
+                                                initialfile=os.path.splitext(d.name)[0] + ".csv",
+                                                filetypes=[("CSV", "*.csv")])
+            if not path:
+                return False
+            path = os.path.normpath(path)
+        elif os.path.exists(path) and os.path.getmtime(path) != d.mtime and not messagebox.askyesno(
+                APP, "%s was changed on disk after you opened it.\n\nOverwrite it with your version?" % d.name,
+                parent=self.root):
+            return False
+        meta = d.meta if d.meta.get("kind") == "csv" else {"delim": ",", "enc": "utf-8-sig"}
+        tmp = path + ".tmp"
+        try:
+            self._backup(path)
+            for enc in (meta["enc"], "utf-8-sig"):          # a cp1252 file that gets a new character -> UTF-8
+                try:
+                    with open(tmp, "w", newline="", encoding=enc) as f:
+                        w = csv.writer(f, delimiter=meta["delim"])
+                        w.writerow(d.heads)
+                        w.writerows(d.rows)
+                    break
+                except UnicodeEncodeError:
+                    continue
+            os.replace(tmp, path)
+        except OSError as ex:
+            messagebox.showerror(APP, "Not saved:\n%s" % ex, parent=self.root)
+            return False
+        d.meta = {"kind": "csv", "delim": meta["delim"], "enc": enc}
+        d.path, d.name, d.mtime, d.dirty = path, os.path.basename(path), os.path.getmtime(path), False
+        self.tabbar.redraw()
+        self._save_highlights()
+        self.log("Save", path, "%d rows" % len(d.rows))
+        self.flash("Saved %s" % d.name)
+        return True
+
+    def _confirm_close(self, doc):
+        if not doc.dirty:
+            return True
+        self.switch_to(doc)
+        ans = messagebox.askyesnocancel(APP, "Save changes to %s?" % doc.name, parent=self.root)
+        return False if ans is None else (self.save() if ans else True)
+
+    # ---------------------------------------------------------- saved searches
+    def _fill_saved(self, menu):
+        menu.delete(0, "end")
+        items = self._read_json(SEARCHES_FILE, [])
+        for it in items:
+            menu.add_command(label=it.get("label", "?"), accelerator=it.get("query", ""),
+                             command=lambda q=it.get("query", ""): self.q.set(q))
+        if items:
+            menu.add_separator()
+        menu.add_command(label="Save Current Search\u2026", command=self.save_search)
+        menu.add_command(label="Edit Saved Searches (file)", command=self.edit_searches)
+
+    def _f_menu(self):
+        if getattr(self, "_fpop", None):
+            self._fpop.destroy()
+        m = self._fpop = self._mk_menu()
+        self._fill_saved(m)
+        m.tk_popup(self.fbtn.winfo_rootx(), self.fbtn.winfo_rooty() + self.fbtn.winfo_height())
+
+    def save_search(self):
+        query = self.q.get().strip()
+        if not query:
+            return self.flash("Type a search first")
+        name = simpledialog.askstring(APP, "Name for this search:", initialvalue=query, parent=self.root)
+        if name:
+            items = self._read_json(SEARCHES_FILE, [])
+            items.append({"label": name.strip(), "query": query})
+            self._write_json(SEARCHES_FILE, items)
+            self.flash("Saved search: %s" % name.strip())
+
+    def edit_searches(self):
+        if not os.path.exists(SEARCHES_FILE):
+            self._write_json(SEARCHES_FILE, [{"label": "Example", "query": "Column:text"}])
+        self.open_target(SEARCHES_FILE)
+
+    # -------------------------------------------------------- history, session
+    def open_history(self):
+        if not os.path.exists(HISTORY_FILE):
+            self.log("History started", "")
+        self.open_target(HISTORY_FILE)
 
     def log(self, action, path, note=""):
         try:
@@ -747,28 +1587,44 @@ class App:
         except OSError:
             pass
 
-    def _read_session(self):
+    @staticmethod
+    def _read_json(path, default):
         try:
-            with open(SESSION_FILE, encoding="utf-8") as f:
+            with open(path, encoding="utf-8") as f:
                 return json.load(f)
         except (OSError, ValueError):
-            return {}
+            return default
 
-    def _save_session(self):
+    @staticmethod
+    def _write_json(path, data):
         try:
             os.makedirs(DATA_DIR, exist_ok=True)
-            with open(SESSION_FILE, "w", encoding="utf-8") as f:
-                json.dump({"files": [d.path for d in self.docs], "geometry": self.root.winfo_geometry().split("+")[0],
-                           "active": self.docs.index(self.doc) if self.doc in self.docs else 0}, f)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=1, ensure_ascii=False)
         except OSError:
             pass
 
+    def _save_session(self):
+        if not hasattr(self, "grid"):
+            return
+        widths = self.session.get("widths", {})
+        for d in self.docs:
+            widths[d.path] = d.widths
+        self.session = {"files": [d.path for d in self.docs], "widths": widths,
+                        "active": self.docs.index(self.doc) if self.doc in self.docs else 0,
+                        "geometry": self.root.winfo_geometry().split("+")[0] if self.root.winfo_ismapped() else
+                        self.session.get("geometry", "1100x650"),
+                        "on_top": bool(self.top_var.get()), "glass": int(self.glass_var.get())}
+        self._write_json(SESSION_FILE, self.session)
+
     def quit(self):
-        self._save_session()
-        self.root.destroy()
+        if all(self._confirm_close(d) for d in list(self.docs)):
+            self._save_session()
+            self.root.destroy()
 
 
 def main():
+    enable_dark_menus()
     root, dnd = make_root()
     App(root, dnd, [a for a in sys.argv[1:] if os.path.isfile(a)])
     root.mainloop()
