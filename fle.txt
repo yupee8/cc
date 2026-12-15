@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# File: __fle_v3.7.py
+# File: __fle_v3.8.py
 """
-__fle_v3.7.py - File List Editor v3.7
+__fle_v3.8.py - File List Editor v3.8
 An "Everything" (voidtools) style file list editor in Python.
 
-Run:      python __fle_v3.7.py            (or pythonw to hide the console)
-          python __fle_v3.7.py list.efu   (open a saved list in a tab)
+Run:      python __fle_v3.8.py            (or pythonw to hide the console)
+          python __fle_v3.8.py list.efu   (open a saved list in a tab)
 Needs:    Python 3.8+ with tkinter.
 Optional: pip install tkinterdnd2   (drag & drop; the app offers to install it)
 
@@ -27,9 +27,10 @@ The version after x.9 is (x+1).1: 1.9 -> 2.1, 2.9 -> 3.1 (never x.10 or x.0).
   - Text to Contents: copies the text under every Square annotation of the selected PDFs into that
     annotation's Contents (an existing comment is replaced). "Empty Only" leaves squares that already
     have a comment alone. "Lines with -" joins the lines of a multi-line square with - instead of a space.
-  - Words to Squares: type a list of words/phrases (one per line); every occurrence in the selected PDFs
-    gets a Square whose Contents is the word (not case sensitive, part of a longer word counts). The
-    words found nowhere are listed afterwards.
+  - Words to Squares: the box shows your saved list of words/phrases (one per line; the file is
+    words_to_squares.txt in the data folder, so it survives restarts). Add or delete lines, then Run
+    (saves and runs) or Save (saves only). Every occurrence in the selected PDFs gets a Square whose
+    Contents is the word (not case sensitive, part of a longer word counts). Words found nowhere are listed.
 * Drag rows into other programs (Windows: copy only; to move files use Ctrl+X, Ctrl+V).
 * "T" button right of the search box: choose how see-through the window is.
 * "F" button next to Refresh: pick a ready-made pattern, then edit it.
@@ -88,7 +89,8 @@ SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
 COVER_SCRIPT = os.path.join(DATA_DIR, "Cover.ps1")
 HISTORY_FILE = os.path.join(DATA_DIR, "history.csv")
 PRESETS_FILE = os.path.join(DATA_DIR, "regex_presets.json")
-VERSION = "3.7"
+WORDS_FILE = os.path.join(DATA_DIR, "words_to_squares.txt")      # the saved list for Words to Squares
+VERSION = "3.8"
 EPOCH_DIFF = 11644473600       # seconds between 1601-01-01 and 1970-01-01 (FILETIME)
 EFU_HEADER = "Filename,Size,Date Modified,Date Created,Attributes"
 SQUARE_COLOR = (1, 0, 0)            # outline of the squares made by "Words to Squares" (r, g, b: 0-1)
@@ -1175,6 +1177,41 @@ def squares_for_words(path, words, backup=None):
         doc.close()
 
 
+def clean_words(text):
+    """One word/phrase per line: trimmed, no blank lines, no duplicates (not case sensitive), order kept."""
+    seen, out = set(), []
+    for w in (x.strip() for x in text.splitlines()):
+        if w and w.casefold() not in seen:
+            seen.add(w.casefold())
+            out.append(w)
+    return out
+
+
+def load_words():
+    """The saved word list ([] if there is none yet). UTF-8 with or without BOM, else the Windows code page."""
+    try:
+        with open(WORDS_FILE, "rb") as f:
+            raw = f.read()
+    except OSError:
+        return []
+    for enc in (("utf-8-sig", "mbcs") if IS_WIN else ("utf-8-sig",)):
+        try:
+            return clean_words(raw.decode(enc))
+        except UnicodeDecodeError:
+            pass
+    return clean_words(raw.decode("utf-8", "replace"))
+
+
+def save_words(words):
+    """Write the word list (one per line) to the data folder. Returns how many words."""
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp = WORDS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8-sig") as f:                  # BOM: every Notepad reads it as UTF-8
+        f.write("".join(w + "\n" for w in words))
+    os.replace(tmp, WORDS_FILE)
+    return len(words)
+
+
 # the "Squares" submenu: native-menu id, label, App method, its arguments
 SQUARE_ACTIONS = ((14, "Text to Contents", "squares_to_contents", {}),
                   (15, "Text to Contents (Empty Only)", "squares_to_contents", {"only_empty": True}),
@@ -1513,11 +1550,12 @@ class RenameDialog(tk.Toplevel):
 
 
 class TextBoxDialog(tk.Toplevel):
-    """Dark multi-line box: asks for text (OK = Ctrl+Enter) or, with readonly, shows a report you can copy."""
+    """Dark multi-line box: asks for text (OK = Ctrl+Enter) or, with readonly, shows a report you can copy.
+    save(text) -> short message adds a Save button that keeps the box open (the message goes in the title)."""
 
-    def __init__(self, parent, title, label, text="", readonly=False):
+    def __init__(self, parent, title, label, text="", readonly=False, save=None, ok="OK"):
         super().__init__(parent)
-        self.result = None
+        self.result, self.base_title, self.on_save = None, title, save
         self.withdraw()
         self.title(title)
         self.configure(bg=BG)
@@ -1533,12 +1571,15 @@ class TextBoxDialog(tk.Toplevel):
         vsb.pack(side="right", fill="y")
         self.box.pack(side="left", fill="both", expand=True)
         self.box.insert("1.0", text)
+        self.box.mark_set("insert", "end")                           # new lines go below the existing ones
         if readonly:
             self.box.configure(state="disabled")
         bar = ttk.Frame(self, padding=(12, 10, 12, 12))
         bar.pack(fill="x")
         ttk.Button(bar, text="Close" if readonly else "Cancel", command=self.destroy).pack(side="right")
-        ttk.Button(bar, text="Copy" if readonly else "OK", command=self._copy if readonly else self._ok).pack(side="right", padx=(0, 6))
+        ttk.Button(bar, text="Copy" if readonly else ok, command=self._copy if readonly else self._ok).pack(side="right", padx=(0, 6))
+        if save:
+            ttk.Button(bar, text="Save", command=self._save).pack(side="right", padx=(0, 6))
         self.bind("<Escape>", lambda e: self.destroy())
         self.bind("<Control-Return>", lambda e: self._ok())
         self.update_idletasks()
@@ -1557,6 +1598,12 @@ class TextBoxDialog(tk.Toplevel):
     def _ok(self):
         self.result = self.box.get("1.0", "end")
         self.destroy()
+
+    def _save(self):
+        try:
+            self.title("%s - %s" % (self.base_title, self.on_save(self.box.get("1.0", "end"))))
+        except Exception as ex:
+            messagebox.showwarning(APP, "Could not save:\n%s" % ex, parent=self)
 
     def _copy(self):
         self.clipboard_clear()
@@ -4079,15 +4126,24 @@ class App:
         self._square_job("Square text to contents" + (" (%s)" % ", ".join(opts) if opts else ""), pdfs, one)
 
     def words_to_squares(self):
-        """Ask for a list of words, put a Square (Contents = the word) on every occurrence in the selected PDFs
-        and list the words that were found nowhere."""
+        """Show the saved word list (words_to_squares.txt) to edit, put a Square (Contents = the word) on every
+        occurrence in the selected PDFs and list the words that were found nowhere."""
         pdfs = self._square_ready()
         if not pdfs:
             return
-        text = TextBoxDialog(self.root, "Words to Squares", "One word or phrase per line (not case sensitive):").show()
-        words = list(dict.fromkeys(w.strip() for w in (text or "").splitlines() if w.strip()))
-        if not words:
+        saved = "\n".join(load_words())
+        text = TextBoxDialog(self.root, "Words to Squares",
+                             "One word or phrase per line (not case sensitive).\nThe list is kept in %s in the data folder." % os.path.basename(WORDS_FILE),
+                             saved + "\n" if saved else "", save=lambda t: "saved %d" % save_words(clean_words(t)), ok="Run").show()
+        if text is None:                                             # cancelled: the saved list stays as it was
             return
+        words = clean_words(text)
+        try:
+            save_words(words)                                        # the list stays as you left it
+        except OSError as ex:
+            messagebox.showwarning(APP, "Could not save the word list:\n%s" % ex, parent=self.root)
+        if not words:
+            return self.flash("Words to squares: the list is empty")
 
         def one(p, backup):
             added, already, missing = squares_for_words(p, words, backup)
