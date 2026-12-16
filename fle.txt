@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# File: __fle_v3.9.py
+# File: __fle_v4.1.py
 """
-__fle_v3.9.py - File List Editor v3.9
+__fle_v4.1.py - File List Editor v4.1
 An "Everything" (voidtools) style file list editor in Python.
 
-Run:      python __fle_v3.9.py            (or pythonw to hide the console)
-          python __fle_v3.9.py list.efu   (open a saved list in a tab)
+Run:      python __fle_v4.1.py            (or pythonw to hide the console)
+          python __fle_v4.1.py list.efu   (open a saved list in a tab)
 Needs:    Python 3.8+ with tkinter.
 Optional: pip install tkinterdnd2   (drag & drop; the app offers to install it)
 
@@ -32,6 +32,9 @@ The version after x.9 is (x+1).1: 1.9 -> 2.1, 2.9 -> 3.1 (never x.10 or x.0).
     (saves and runs) or Save (saves only). Every occurrence in the selected PDFs gets a Square whose
     Contents is the word (not case sensitive, part of a longer word counts). Words found nowhere are listed.
     These squares are magenta, see-through, no border (the SQUARE_LOOK constant); no other command uses it.
+    Load... fills the box from any txt file (nothing is saved until Save or Run). The "Words not found"
+    window has Save As... (writes the remaining words - found in none of the selected PDFs - to any file)
+    and Use as Word List (makes them the saved list; the old one is kept as words_to_squares_previous.txt).
 * Drag rows into other programs (Windows: copy only; to move files use Ctrl+X, Ctrl+V).
 * "T" button right of the search box: choose how see-through the window is.
 * "F" button next to Refresh: pick a ready-made pattern, then edit it.
@@ -91,7 +94,9 @@ COVER_SCRIPT = os.path.join(DATA_DIR, "Cover.ps1")
 HISTORY_FILE = os.path.join(DATA_DIR, "history.csv")
 PRESETS_FILE = os.path.join(DATA_DIR, "regex_presets.json")
 WORDS_FILE = os.path.join(DATA_DIR, "words_to_squares.txt")      # the saved list for Words to Squares
-VERSION = "3.9"
+WORDS_PREV_FILE = os.path.join(DATA_DIR, "words_to_squares_previous.txt")   # the list before "Use as Word List"
+TXT_TYPES = [("Text files", "*.txt"), ("All files", "*.*")]
+VERSION = "4.1"
 EPOCH_DIFF = 11644473600       # seconds between 1601-01-01 and 1970-01-01 (FILETIME)
 EFU_HEADER = "Filename,Size,Date Modified,Date Created,Attributes"
 # look of the squares made by "Words to Squares" only (Acrobat's property names; width 0 = no border;
@@ -1195,10 +1200,11 @@ def clean_words(text):
     return out
 
 
-def load_words():
-    """The saved word list ([] if there is none yet). UTF-8 with or without BOM, else the Windows code page."""
+def load_words(path=None):
+    """The words in a txt file ([] if there are none): the saved list by default. UTF-8 with or without BOM,
+    else the Windows code page."""
     try:
-        with open(WORDS_FILE, "rb") as f:
+        with open(path or WORDS_FILE, "rb") as f:
             raw = f.read()
     except OSError:
         return []
@@ -1210,13 +1216,14 @@ def load_words():
     return clean_words(raw.decode("utf-8", "replace"))
 
 
-def save_words(words):
-    """Write the word list (one per line) to the data folder. Returns how many words."""
-    os.makedirs(DATA_DIR, exist_ok=True)
-    tmp = WORDS_FILE + ".tmp"
+def save_words(words, path=None):
+    """Write the words (one per line) to a txt file: the saved list in the data folder by default. Returns how many."""
+    path = path or WORDS_FILE
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8-sig") as f:                  # BOM: every Notepad reads it as UTF-8
         f.write("".join(w + "\n" for w in words))
-    os.replace(tmp, WORDS_FILE)
+    os.replace(tmp, path)
     return len(words)
 
 
@@ -1559,11 +1566,12 @@ class RenameDialog(tk.Toplevel):
 
 class TextBoxDialog(tk.Toplevel):
     """Dark multi-line box: asks for text (OK = Ctrl+Enter) or, with readonly, shows a report you can copy.
-    save(text) -> short message adds a Save button that keeps the box open (the message goes in the title)."""
+    extra = ((label, fn), ...) adds buttons, left of OK/Copy in that order; fn(dialog) may return a short message
+    for the title and the box stays open."""
 
-    def __init__(self, parent, title, label, text="", readonly=False, save=None, ok="OK"):
+    def __init__(self, parent, title, label, text="", readonly=False, ok="OK", extra=()):
         super().__init__(parent)
-        self.result, self.base_title, self.on_save = None, title, save
+        self.result, self.base_title = None, title
         self.withdraw()
         self.title(title)
         self.configure(bg=BG)
@@ -1586,8 +1594,8 @@ class TextBoxDialog(tk.Toplevel):
         bar.pack(fill="x")
         ttk.Button(bar, text="Close" if readonly else "Cancel", command=self.destroy).pack(side="right")
         ttk.Button(bar, text="Copy" if readonly else ok, command=self._copy if readonly else self._ok).pack(side="right", padx=(0, 6))
-        if save:
-            ttk.Button(bar, text="Save", command=self._save).pack(side="right", padx=(0, 6))
+        for name, fn in reversed(extra):
+            ttk.Button(bar, text=name, command=lambda f=fn: self._extra(f)).pack(side="right", padx=(0, 6))
         self.bind("<Escape>", lambda e: self.destroy())
         self.bind("<Control-Return>", lambda e: self._ok())
         self.update_idletasks()
@@ -1607,11 +1615,21 @@ class TextBoxDialog(tk.Toplevel):
         self.result = self.box.get("1.0", "end")
         self.destroy()
 
-    def _save(self):
+    def get_text(self):
+        return self.box.get("1.0", "end")
+
+    def set_text(self, text):
+        self.box.delete("1.0", "end")
+        self.box.insert("1.0", text)
+        self.box.mark_set("insert", "end")
+
+    def _extra(self, fn):
         try:
-            self.title("%s - %s" % (self.base_title, self.on_save(self.box.get("1.0", "end"))))
+            msg = fn(self)
         except Exception as ex:
-            messagebox.showwarning(APP, "Could not save:\n%s" % ex, parent=self)
+            return messagebox.showwarning(APP, "That did not work:\n%s" % ex, parent=self)
+        if msg:
+            self.title("%s - %s" % (self.base_title, msg))
 
     def _copy(self):
         self.clipboard_clear()
@@ -4139,10 +4157,22 @@ class App:
         pdfs = self._square_ready()
         if not pdfs:
             return
+        def save_list(d):
+            return "saved %d" % save_words(clean_words(d.get_text()))
+
+        def load_list(d):                                            # replaces the box only; the saved list changes on Save/Run
+            path = filedialog.askopenfilename(parent=d, title="Load a word list", filetypes=TXT_TYPES)
+            if path:
+                new = load_words(path)
+                if not new:
+                    return "no words found in " + os.path.basename(path)
+                d.set_text("\n".join(new) + "\n")
+                return "loaded %d (not saved yet)" % len(new)
+
         saved = "\n".join(load_words())
         text = TextBoxDialog(self.root, "Words to Squares",
                              "One word or phrase per line (not case sensitive).\nThe list is kept in %s in the data folder." % os.path.basename(WORDS_FILE),
-                             saved + "\n" if saved else "", save=lambda t: "saved %d" % save_words(clean_words(t)), ok="Run").show()
+                             saved + "\n" if saved else "", ok="Run", extra=(("Load...", load_list), ("Save", save_list))).show()
         if text is None:                                             # cancelled: the saved list stays as it was
             return
         words = clean_words(text)
@@ -4161,14 +4191,39 @@ class App:
             return note, added > 0, missing
 
         def report(extras):
+            ok = [m for m in extras.values() if m is not None]       # missing-lists of the PDFs that worked (a failed one has None)
+            remaining = [w for w in words if all(w in m for m in ok)] if ok else []   # found in none of them
             many, lines = len(pdfs) > 1, []
             for p in pdfs:
                 if extras.get(p):
                     lines += ([os.path.basename(p) + ":"] if many else []) + extras[p] + ([""] if many else [])
+            none_left = "nothing remaining: every word was found in at least one PDF"
+
+            def save_as(d):
+                if not remaining:
+                    return none_left
+                path = filedialog.asksaveasfilename(parent=d, title="Save the remaining words", defaultextension=".txt", filetypes=TXT_TYPES,
+                                                    initialdir=os.path.dirname(pdfs[0]), initialfile="words_remaining.txt")
+                if path:
+                    return "saved %d to %s" % (save_words(remaining, path), os.path.basename(path))
+
+            def use_list(d):
+                if not remaining:
+                    return none_left
+                old = load_words()
+                if [w.casefold() for w in old] == [w.casefold() for w in remaining]:
+                    return "already the saved word list"
+                if messagebox.askyesno(APP, "Replace the saved word list (%d words) with the %d remaining word%s?\n\nThe old list is kept as %s."
+                                       % (len(old), len(remaining), "" if len(remaining) == 1 else "s", os.path.basename(WORDS_PREV_FILE)), parent=d):
+                    if os.path.exists(WORDS_FILE):
+                        shutil.copy2(WORDS_FILE, WORDS_PREV_FILE)
+                    return "saved %d as the word list" % save_words(remaining)
+
             if lines:
-                TextBoxDialog(self.root, "Words not found", "Not found in the PDF%s:" % ("s" if many else ""),
-                              "\n".join(lines).strip(), readonly=True).show()
-            else:
+                label = ("Not found per PDF. Remaining (found in none of them): %d" if many else "Not found in the PDF (%d):") % len(remaining)
+                TextBoxDialog(self.root, "Words not found", label, "\n".join(lines).strip(), readonly=True,
+                              extra=(("Save As...", save_as), ("Use as Word List", use_list))).show()
+            elif ok:
                 self.flash("Words to squares: all %d words found" % len(words), 9000)
 
         self._square_job("Words to squares", pdfs, one, report)
