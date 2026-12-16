@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# File: __fle_v4.1.py
+# File: __fle_v4.2.py
 """
-__fle_v4.1.py - File List Editor v4.1
+__fle_v4.2.py - File List Editor v4.2
 An "Everything" (voidtools) style file list editor in Python.
 
-Run:      python __fle_v4.1.py            (or pythonw to hide the console)
-          python __fle_v4.1.py list.efu   (open a saved list in a tab)
+Run:      python __fle_v4.2.py            (or pythonw to hide the console)
+          python __fle_v4.2.py list.efu   (open a saved list in a tab)
 Needs:    Python 3.8+ with tkinter.
 Optional: pip install tkinterdnd2   (drag & drop; the app offers to install it)
 
@@ -31,7 +31,9 @@ The version after x.9 is (x+1).1: 1.9 -> 2.1, 2.9 -> 3.1 (never x.10 or x.0).
     words_to_squares.txt in the data folder, so it survives restarts). Add or delete lines, then Run
     (saves and runs) or Save (saves only). Every occurrence in the selected PDFs gets a Square whose
     Contents is the word (not case sensitive, part of a longer word counts). Words found nowhere are listed.
-    These squares are magenta, see-through, no border (the SQUARE_LOOK constant); no other command uses it.
+    These squares are magenta, see-through, no border (the SQUARE_LOOK constant) and fit the printed letters
+    exactly: their real height and width, measured on a high-resolution render (SQUARE_PAD adds or removes
+    space around them). No other command uses this look.
     Load... fills the box from any txt file (nothing is saved until Save or Run). The "Words not found"
     window has Save As... (writes the remaining words - found in none of the selected PDFs - to any file)
     and Use as Word List (makes them the saved list; the old one is kept as words_to_squares_previous.txt).
@@ -57,6 +59,7 @@ The version after x.9 is (x+1).1: 1.9 -> 2.1, 2.9 -> 3.1 (never x.10 or x.0).
   rename, move or delete files while they are in a list.
 """
 import csv
+import collections
 import ctypes
 import hashlib
 import datetime
@@ -96,13 +99,14 @@ PRESETS_FILE = os.path.join(DATA_DIR, "regex_presets.json")
 WORDS_FILE = os.path.join(DATA_DIR, "words_to_squares.txt")      # the saved list for Words to Squares
 WORDS_PREV_FILE = os.path.join(DATA_DIR, "words_to_squares_previous.txt")   # the list before "Use as Word List"
 TXT_TYPES = [("Text files", "*.txt"), ("All files", "*.*")]
-VERSION = "4.1"
+VERSION = "4.2"
 EPOCH_DIFF = 11644473600       # seconds between 1601-01-01 and 1970-01-01 (FILETIME)
 EFU_HEADER = "Filename,Size,Date Modified,Date Created,Attributes"
 # look of the squares made by "Words to Squares" only (Acrobat's property names; width 0 = no border;
 # style S and border effect S / intensity 0 are the defaults, so there is nothing to write for them)
 SQUARE_LOOK = {"author": "magenta", "subject": "magenta", "opacity": 0.30499267578125, "width": 0,
                "strokeColor": (1, 0, 1), "fillColor": (1, 0, 1)}
+SQUARE_PAD = 0.0                    # space (pt) added around the printed letters by "Words to Squares"; 0 = exactly the letters
 
 # ----------------------------------------------------------------- dark palette
 BG, PANEL, HOVER = "#1e1f22", "#2b2d30", "#3a3c41"
@@ -1150,26 +1154,85 @@ def square_text_to_contents(path, backup=None, only_empty=False, line_sep=" "):
         doc.close()
 
 
+def page_glyphs(page):
+    """(centre x, centre y, box) of every printed character of the page. With a recent PyMuPDF the box follows the
+    real height of the letter (TEXT_ACCURATE_BBOXES), else it is the height of the text line."""
+    fitz = load_fitz()
+    flags = (fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES) | getattr(fitz, "TEXT_ACCURATE_BBOXES", 0)
+    out = []
+    for blk in page.get_text("rawdict", flags=flags)["blocks"]:
+        for ln in blk.get("lines", ()):
+            for sp in ln["spans"]:
+                out += [((b[0] + b[2]) / 2, (b[1] + b[3]) / 2, b) for b in (c["bbox"] for c in sp["chars"] if c["c"].strip())]
+    return out
+
+
+def printed_rect(page, hit, glyphs, dl, dpi=600, margin=0.3):
+    """The rectangle of what is really printed inside the text rectangle `hit` (from search_for): the glyph boxes of
+    its letters mark the area, then the ink on a high-resolution render of the page decides the edges. `dl` = the
+    page's display list (annots=False). Keeps the glyph boxes where no ink is found; a side where the ink runs on
+    past the area (an underline, a table line) also keeps the glyph box. Rotated pages work (rotated-page space)."""
+    fitz = load_fitz()
+    x0, y0, x1, y1 = hit
+    boxes = [b for cx, cy, b in glyphs if x0 <= cx < x1 and y0 <= cy < y1]
+    if not boxes:
+        return hit
+    box = fitz.Rect(min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes))
+    m, z = page.rotation_matrix, dpi / 72
+    win, step = box * m + (-margin, -margin, margin, margin), max(0.3, 0.03 * min(box.width, box.height))
+    for rnd in range(3):                                             # the window grows where a letter reaches past it (j, f ...)
+        pix = dl.get_pixmap(matrix=fitz.Matrix(z, z), clip=win, colorspace=fitz.csGRAY, alpha=False)
+        w, h, s = pix.width, pix.height, pix.samples
+        bg = collections.Counter(s[:w] + s[-w:] + s[::w] + s[w - 1::w]).most_common(1)[0][0]   # colour of the window's border
+        lo, hi = bg - 64, bg + 64
+        rows, cols = (lambda i: s[i * w:(i + 1) * w]), (lambda i: s[i::w])
+
+        def first(n, line):                                          # first row/column from an edge with ink in it
+            for i in range(n):
+                v = line(i)
+                if min(v) < lo or max(v) > hi:
+                    return i
+
+        top, left = first(h, rows), first(w, cols)
+        if top is None:                                              # nothing dark: keep the glyph boxes
+            return box
+        bottom, right = h - 1 - first(h, lambda i: rows(h - 1 - i)), w - 1 - first(w, lambda i: cols(w - 1 - i))
+        edge = (left == 0, top == 0, right == w - 1, bottom == h - 1)
+        if not any(edge) or rnd == 2:
+            break
+        win = win + (-step * edge[0], -step * edge[1], step * edge[2], step * edge[3])
+    ink, b = fitz.Rect((pix.x + left) / z, (pix.y + top) / z, (pix.x + right + 1) / z, (pix.y + bottom + 1) / z), box * m
+    return fitz.Rect(b.x0 if edge[0] else ink.x0, b.y0 if edge[1] else ink.y0,
+                     b.x1 if edge[2] else ink.x1, b.y1 if edge[3] else ink.y1) * ~m
+
+
 def squares_for_words(path, words, backup=None):
     """Put a Square (Contents = the word) on every occurrence of each word/phrase. Returns (added, already,
     missing): already = hits that had a square with that Contents, missing = the words found nowhere.
     Not case sensitive; part of a longer word counts. Saved incrementally in place; `backup` is copied
     first, only when a square is added."""
-    fitz, L = load_fitz(), SQUARE_LOOK
+    fitz, L, P = load_fitz(), SQUARE_LOOK, SQUARE_PAD
     doc = fitz.open(path)
     try:
         found, added, already = set(), 0, 0
         for page in doc:
             marked = [(a.rect, a.info["content"].strip().casefold()) for a in page.annots() if a.type[1] == "Square"]
             tp = page.get_textpage()                                 # one text extraction per page, not per word
+            glyphs = dl = None                                       # read when the page gets its first square
             for word in words:
                 for r in page.search_for(word, textpage=tp):
                     found.add(word)
+                    if glyphs is None:
+                        glyphs, dl = page_glyphs(page), page.get_displaylist(annots=False)
+                    try:
+                        r = printed_rect(page, r, glyphs, dl)        # exactly the printed letters, not the text line's box
+                    except Exception:                                # an odd page or font: keep the text rectangle
+                        pass
                     c = fitz.Point((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2)
                     if any(box.contains(c) and text == word.casefold() for box, text in marked):
                         already += 1
                         continue
-                    a = page.add_rect_annot(r + (-1, -1, 1, 1))
+                    a = page.add_rect_annot(r + (-P, -P, P, P))
                     a.set_colors(stroke=L["strokeColor"], fill=L["fillColor"])
                     a.set_border(width=L["width"], style="S")
                     a.set_opacity(L["opacity"])
