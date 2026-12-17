@@ -1,0 +1,644 @@
+#!/usr/bin/env python3
+"""PDF Diff: drop two PDFs, line them up page by page, export a diff PDF.
+
+The comparison follows vslavik/diff-pdf (GPL-2.0-or-later); so does this file.
+
+Install:  pip install pymupdf pillow numpy tkinterdnd2
+Run:      python pdf_diff_tk.py            (optionally: python pdf_diff_tk.py a.pdf b.pdf)
+"""
+VERSION = "1.0.0"
+# Bump VERSION on every change and add a line below.
+#   1.0.0  First Tkinter version: drag and drop or browse, dark UI,
+#          per-page shift of either PDF, diff PDF export.
+
+import os
+import queue
+import sys
+import threading
+import tkinter as tk
+import tkinter.font as tkfont
+from tkinter import filedialog, ttk
+from urllib.parse import unquote
+
+try:
+    import numpy as np
+    from PIL import Image, ImageTk
+    try:
+        import pymupdf as fitz
+    except ImportError:
+        import fitz
+except ImportError as e:
+    sys.exit(f"Missing package: {e.name}\nInstall with:  pip install pymupdf pillow numpy tkinterdnd2")
+
+try:
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+except ImportError:
+    DND_FILES = TkinterDnD = None
+
+PREVIEW_DPI = 150
+STEPS = ("0.25", "1", "5", "20")      # shift step, in PDF points
+EXPORT_DPIS = ("150", "200", "300", "400")
+PAD = 16
+C = dict(bg="#0f0f10", canvas="#0a0a0b", surface="#17181a", raised="#222428",
+         hover="#2e3136", line="#2b2d31", text="#e4e6ea", muted="#868b95",
+         accent="#7aa2f7", accent_hi="#9bb9f9", bad="#f7768e")
+
+
+# ---------------------------------------------------------------- comparison
+
+def render(doc, index, dpi, shift=(0.0, 0.0)):
+    """Page at dpi, moved by shift (points, can be fractional, so alignment is exact at any dpi).
+    Returns (array, x, y): an (h, w, 3) uint8 image and its top-left corner in px; None if no such page."""
+    if index >= doc.page_count:
+        return None
+    z = dpi / 72
+    matrix = fitz.Matrix(z, 0, 0, z, shift[0] * z, shift[1] * z)
+    pix = doc[index].get_pixmap(matrix=matrix, colorspace=fitz.csRGB, alpha=False)
+    return np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, 3).copy(), pix.x, pix.y
+
+
+def compose(a, b):
+    """Put two rendered pages on white canvases of the same size.
+    Returns canvas_a, canvas_b and the canvas origin in the pages' coordinates."""
+    placed = [p for p in (a, b) if p is not None]
+    x0, y0 = min(p[1] for p in placed), min(p[2] for p in placed)
+    w = max(p[1] + p[0].shape[1] for p in placed) - x0
+    h = max(p[2] + p[0].shape[0] for p in placed) - y0
+
+    def place(p):
+        canvas = np.full((h, w, 3), 255, np.uint8)
+        if p is not None:
+            img, x, y = p
+            canvas[y - y0:y - y0 + img.shape[0], x - x0:x - x0 + img.shape[1]] = img
+        return canvas
+    return place(a), place(b), x0, y0
+
+
+def diff_image(ca, cb):
+    """A's pixels with the red channel taken from B (same look as diff-pdf):
+    only in A = red/magenta, only in B = cyan, in both = unchanged."""
+    out = ca.copy()
+    out[..., 0] = cb[..., 0]
+    return out
+
+
+def export_pdf(path_a, path_b, offsets, dpi, only_changed, out_path, report):
+    """Worker for the export button; offsets are per page (dx, dy) in points, B relative to A."""
+    try:
+        a, b, out = fitz.open(path_a), fitz.open(path_b), fitz.open()
+        total, changed = max(a.page_count, b.page_count), 0
+        for i in range(total):
+            report(("progress", i, total))
+            ia, ib = render(a, i, dpi), render(b, i, dpi, offsets[i])
+            ca, cb, _, _ = compose(ia, ib)
+            differs = ia is None or ib is None or bool((ca != cb).any())
+            changed += differs
+            if not differs and only_changed:
+                continue
+            if not differs:      # identical page: keep it as vector
+                page = out.new_page(width=a[i].rect.width, height=a[i].rect.height)
+                page.show_pdf_page(page.rect, a, i)
+            else:
+                view = diff_image(ca, cb)
+                h, w = view.shape[:2]
+                page = out.new_page(width=w * 72 / dpi, height=h * 72 / dpi)
+                page.insert_image(page.rect, pixmap=fitz.Pixmap(fitz.csRGB, w, h, view.tobytes(), False))
+        if out.page_count:
+            out.save(out_path, garbage=3, deflate=True)
+        report(("done", out.page_count, changed, out_path))
+    except Exception as e:  # shown in the status bar
+        report(("error", str(e)))
+
+
+# ------------------------------------------------------------------- widgets
+
+class Zone(tk.Frame):
+    """One PDF slot: shows the file, accepts drops, opens a file dialog on click."""
+
+    def __init__(self, parent, tag, on_click):
+        super().__init__(parent, bg=C["surface"], highlightthickness=1, cursor="hand2",
+                         highlightbackground=C["line"], highlightcolor=C["line"])
+        bold = tkfont.nametofont("TkDefaultFont").copy()
+        bold.configure(weight="bold", size=13)
+        self.tag = tk.Label(self, text=tag, font=bold, fg=C["accent"], bg=C["raised"], width=3)
+        self.name = tk.Label(self, anchor="w", bg=C["surface"], fg=C["text"])
+        self.meta = tk.Label(self, anchor="w", bg=C["surface"], fg=C["muted"])
+        self.tag.grid(row=0, column=0, rowspan=2, sticky="ns", padx=(0, 10))
+        self.name.grid(row=0, column=1, sticky="we", pady=(8, 0))
+        self.meta.grid(row=1, column=1, sticky="we", pady=(0, 8))
+        self.columnconfigure(1, weight=1)
+        self.parts = (self, self.tag, self.name, self.meta)
+        for w in self.parts:
+            w.bind("<Button-1>", lambda e: on_click())
+        self.show("Drop a PDF here", "or click to browse")
+
+    def show(self, name, meta, error=False):
+        self.name.configure(text=name if len(name) < 42 else name[:39] + "…")
+        self.meta.configure(text=meta, fg=C["bad"] if error else C["muted"])
+
+    def highlight(self, on):
+        self.configure(highlightbackground=C["accent"] if on else C["line"],
+                       highlightcolor=C["accent"] if on else C["line"])
+
+
+def apply_dark_theme(root):
+    root.configure(bg=C["bg"])
+    default = tkfont.nametofont("TkDefaultFont")
+    default.configure(size=10)
+    tkfont.nametofont("TkTextFont").configure(size=10)
+    s = ttk.Style(root)
+    s.theme_use("clam")
+    s.configure(".", background=C["bg"], foreground=C["text"], bordercolor=C["line"],
+                lightcolor=C["bg"], darkcolor=C["bg"], troughcolor=C["bg"],
+                focuscolor=C["bg"], font=default)
+    s.configure("Muted.TLabel", foreground=C["muted"])
+    s.configure("Section.TLabel", foreground=C["muted"], font=(default.actual("family"), 8, "bold"))
+    s.configure("Surface.TFrame", background=C["surface"])
+    s.configure("TButton", background=C["raised"], foreground=C["text"], borderwidth=0,
+                padding=(10, 5), focusthickness=0, relief="flat")
+    s.map("TButton", background=[("disabled", C["surface"]), ("active", C["hover"])],
+          foreground=[("disabled", C["muted"])])
+    s.configure("Accent.TButton", background=C["accent"], foreground="#0f0f10", padding=(10, 7))
+    s.map("Accent.TButton", background=[("disabled", C["raised"]), ("active", C["accent_hi"])],
+          foreground=[("disabled", C["muted"])])
+    s.configure("Seg.Toolbutton", background=C["raised"], foreground=C["muted"], borderwidth=0,
+                padding=(11, 4), relief="flat", focusthickness=0)
+    s.map("Seg.Toolbutton", background=[("selected", C["accent"]), ("active", C["hover"])],
+          foreground=[("selected", "#0f0f10"), ("active", C["text"])])
+    s.configure("TEntry", fieldbackground=C["raised"], foreground=C["text"], insertcolor=C["text"],
+                bordercolor=C["line"], lightcolor=C["raised"], darkcolor=C["raised"], padding=4)
+    s.map("TEntry", bordercolor=[("focus", C["accent"])], lightcolor=[("focus", C["accent"])],
+          darkcolor=[("focus", C["accent"])])
+    s.configure("TCombobox", fieldbackground=C["raised"], background=C["raised"], foreground=C["text"],
+                arrowcolor=C["muted"], bordercolor=C["line"], lightcolor=C["raised"],
+                darkcolor=C["raised"], padding=4)
+    s.map("TCombobox", fieldbackground=[("readonly", C["raised"])], foreground=[("readonly", C["text"])],
+          selectbackground=[("readonly", C["raised"])], selectforeground=[("readonly", C["text"])])
+    root.option_add("*TCombobox*Listbox.background", C["raised"])
+    root.option_add("*TCombobox*Listbox.foreground", C["text"])
+    root.option_add("*TCombobox*Listbox.selectBackground", C["accent"])
+    root.option_add("*TCombobox*Listbox.selectForeground", "#0f0f10")
+    s.configure("TCheckbutton", background=C["bg"], foreground=C["text"],
+                indicatorbackground=C["raised"], indicatorforeground="#0f0f10",
+                indicatormargin=(0, 0, 6, 0))
+    s.map("TCheckbutton", indicatorbackground=[("selected", C["accent"])],
+          background=[("active", C["bg"])])
+    for orient in ("Vertical", "Horizontal"):   # slim scrollbars without arrows
+        side = "ns" if orient == "Vertical" else "we"
+        s.layout(f"{orient}.TScrollbar", [(f"{orient}.Scrollbar.trough", {"sticky": side, "children": [
+            (f"{orient}.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"})]})])
+    s.configure("TScrollbar", background=C["raised"], troughcolor=C["canvas"], bordercolor=C["canvas"],
+                lightcolor=C["raised"], darkcolor=C["raised"], gripcount=0, width=10)
+    s.map("TScrollbar", background=[("active", C["hover"])])
+    if sys.platform == "win32":   # dark title bar and sharp text on Windows
+        try:
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+            root.update_idletasks()
+            hwnd = ctypes.windll.user32.GetParent(root.winfo_id())
+            for attr in (20, 19):
+                ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(ctypes.c_int(1)), 4)
+        except Exception:
+            pass
+
+
+# ----------------------------------------------------------------------- app
+
+class App:
+    def __init__(self, root, dnd):
+        self.root, self.dnd = root, dnd
+        self.docs, self.paths = [None, None], [None, None]
+        self.cache = [{}, {}]
+        self.offsets = []             # per page [dx, dy] in points: B relative to A
+        self.page = 0
+        self.fit, self.zoom, self.eff = True, 1.0, 1.0
+        self.photo = None
+        self._pending = None
+        self._drag = None
+        self.export_q = None
+        self.view = tk.StringVar(value="diff")
+        self.move = tk.StringVar(value="B")
+        self.step = tk.StringVar(value="1")
+        self.dpi = tk.StringVar(value="200")
+        self.only_changed = tk.BooleanVar(value=False)
+        self.x_var, self.y_var = tk.StringVar(), tk.StringVar()
+
+        root.title(f"PDF Diff {VERSION}")
+        root.geometry("1200x790")
+        root.minsize(940, 620)
+        apply_dark_theme(root)
+        self.build()
+        self.bind_keys()
+        self.update_controls()
+        self.refresh()
+        for i, path in enumerate(sys.argv[1:3]):
+            root.after(50, self.load, i, path)
+
+    # ---- layout
+    def build(self):
+        root = self.root
+        root.columnconfigure(0, weight=1)
+        root.rowconfigure(2, weight=1)
+
+        top = ttk.Frame(root, padding=(14, 14, 14, 8))
+        top.grid(row=0, column=0, sticky="we")
+        top.columnconfigure((0, 2), weight=1, uniform="zone")
+        self.zones = [Zone(top, "A", lambda: self.browse(0)), Zone(top, "B", lambda: self.browse(1))]
+        self.zones[0].grid(row=0, column=0, sticky="we")
+        self.zones[1].grid(row=0, column=2, sticky="we")
+        ttk.Button(top, text="⇄", width=3, takefocus=False, command=self.swap).grid(row=0, column=1, padx=8)
+
+        bar = ttk.Frame(root, padding=(14, 4, 14, 8))
+        bar.grid(row=1, column=0, sticky="we")
+        self.prev_btn = ttk.Button(bar, text="‹", width=3, takefocus=False, command=lambda: self.goto(-1))
+        self.next_btn = ttk.Button(bar, text="›", width=3, takefocus=False, command=lambda: self.goto(1))
+        self.page_lbl = ttk.Label(bar, text="– / –", width=9, anchor="center")
+        self.prev_btn.pack(side="left")
+        self.page_lbl.pack(side="left", padx=4)
+        self.next_btn.pack(side="left")
+        self.seg(bar, self.view, (("Diff", "diff"), ("A", "a"), ("B", "b")), self.refresh).pack(side="left", padx=24)
+        ttk.Button(bar, text="Fit", takefocus=False, command=self.zoom_fit).pack(side="right")
+        ttk.Button(bar, text="+", width=3, takefocus=False, command=lambda: self.zoom_by(1.25)).pack(side="right", padx=4)
+        self.zoom_lbl = ttk.Label(bar, text="100%", width=6, anchor="center")
+        self.zoom_lbl.pack(side="right")
+        ttk.Button(bar, text="−", width=3, takefocus=False, command=lambda: self.zoom_by(0.8)).pack(side="right", padx=4)
+
+        main = ttk.Frame(root)
+        main.grid(row=2, column=0, sticky="nswe")
+        main.columnconfigure(0, weight=1)
+        main.rowconfigure(0, weight=1)
+        self.canvas = tk.Canvas(main, bg=C["canvas"], highlightthickness=0, yscrollincrement=40, xscrollincrement=40)
+        vs = ttk.Scrollbar(main, orient="vertical", command=self.canvas.yview)
+        hs = ttk.Scrollbar(main, orient="horizontal", command=self.canvas.xview)
+        self.canvas.configure(yscrollcommand=vs.set, xscrollcommand=hs.set)
+        self.canvas.grid(row=0, column=0, sticky="nswe")
+        vs.grid(row=0, column=1, sticky="ns")
+        hs.grid(row=1, column=0, sticky="we")
+        self.build_panel(main).grid(row=0, column=2, rowspan=2, sticky="ns")
+
+        status = ttk.Frame(root, padding=(14, 6))
+        status.grid(row=3, column=0, sticky="we")
+        self.status = ttk.Label(status, style="Muted.TLabel")
+        self.status.pack(side="left")
+        ttk.Label(status, text=f"v{VERSION}", style="Muted.TLabel").pack(side="right")
+
+        c = self.canvas
+        c.bind("<Configure>", lambda e: self.fit and self.refresh())
+        c.bind("<ButtonPress-1>", self.on_press)
+        c.bind("<B1-Motion>", self.on_motion)
+        c.bind("<ButtonRelease-1>", lambda e: self.on_release())
+        for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            c.bind(ev, self.on_wheel)
+        if self.dnd:
+            for w, which in [(self.zones[0], 0), (self.zones[1], 1), (c, None)]:
+                for t in (w.parts if isinstance(w, Zone) else (w,)):
+                    t.drop_target_register(DND_FILES)
+                    t.dnd_bind("<<Drop>>", lambda e, k=which: self.on_drop(e, k))
+                    if isinstance(w, Zone):
+                        t.dnd_bind("<<DropEnter>>", lambda e, z=w: (z.highlight(True), e.action)[1])
+                        t.dnd_bind("<<DropLeave>>", lambda e, z=w: (z.highlight(False), e.action)[1])
+        else:
+            self.zones[0].meta.configure(text="or click to browse (pip install tkinterdnd2 for drag and drop)")
+
+    def build_panel(self, parent):
+        p = ttk.Frame(parent, padding=(16, 4, 16, 14), width=236)
+        p.grid_propagate(False)
+        p.columnconfigure(0, weight=1)
+        ttk.Label(p, text="SHIFT", style="Section.TLabel").grid(row=0, column=0, sticky="w", pady=(2, 8))
+        mv = ttk.Frame(p)
+        mv.grid(row=1, column=0, sticky="we")
+        ttk.Label(mv, text="Move", style="Muted.TLabel").pack(side="left", padx=(0, 10))
+        self.seg(mv, self.move, (("A", "A"), ("B", "B")), self.update_controls).pack(side="left")
+
+        xy = ttk.Frame(p)
+        xy.grid(row=2, column=0, sticky="we", pady=12)
+        for i, (name, var) in enumerate((("X", self.x_var), ("Y", self.y_var))):
+            ttk.Label(xy, text=name, style="Muted.TLabel").grid(row=i, column=0, pady=3)
+            e = ttk.Entry(xy, textvariable=var, width=8, justify="right")
+            e.grid(row=i, column=1, padx=8, pady=3)
+            e.bind("<Return>", self.commit_entry)
+            e.bind("<FocusOut>", self.commit_entry)
+            ttk.Label(xy, text="pt", style="Muted.TLabel").grid(row=i, column=2)
+
+        pad = ttk.Frame(p)
+        pad.grid(row=3, column=0, pady=(0, 10))
+        for text, r, c, d in (("↑", 0, 1, (0, -1)), ("←", 1, 0, (-1, 0)), ("↓", 1, 1, (0, 1)), ("→", 1, 2, (1, 0))):
+            ttk.Button(pad, text=text, width=3, takefocus=False,
+                       command=lambda d=d: self.nudge(*d)).grid(row=r, column=c, padx=2, pady=2)
+
+        st = ttk.Frame(p)
+        st.grid(row=4, column=0, sticky="we")
+        ttk.Label(st, text="Step", style="Muted.TLabel").pack(side="left", padx=(0, 10))
+        self.seg(st, self.step, tuple((s, s) for s in STEPS), None).pack(side="left")
+
+        ttk.Button(p, text="Reset this page", takefocus=False, command=self.reset_page).grid(row=5, column=0, sticky="we", pady=(16, 4))
+        ttk.Button(p, text="Apply to all pages", takefocus=False, command=self.apply_all).grid(row=6, column=0, sticky="we")
+        ttk.Label(p, style="Muted.TLabel", justify="left", wraplength=200,
+                  text="Shift + drag on the page to move it.\nArrow keys nudge, PgUp / PgDn change page, Ctrl + wheel zooms.",
+                  ).grid(row=7, column=0, sticky="w", pady=(16, 0))
+
+        p.rowconfigure(8, weight=1)
+        ttk.Label(p, text="EXPORT", style="Section.TLabel").grid(row=9, column=0, sticky="w", pady=(0, 8))
+        dp = ttk.Frame(p)
+        dp.grid(row=10, column=0, sticky="we")
+        ttk.Label(dp, text="Resolution", style="Muted.TLabel").pack(side="left")
+        ttk.Combobox(dp, textvariable=self.dpi, values=EXPORT_DPIS, width=5, state="readonly", justify="right").pack(side="right")
+        ttk.Checkbutton(p, text="Only changed pages", variable=self.only_changed, takefocus=False
+                        ).grid(row=11, column=0, sticky="w", pady=10)
+        self.export_btn = ttk.Button(p, text="Export diff PDF", style="Accent.TButton", takefocus=False, command=self.export)
+        self.export_btn.grid(row=12, column=0, sticky="we")
+        return p
+
+    def seg(self, parent, var, items, command):
+        f = ttk.Frame(parent)
+        for text, value in items:
+            ttk.Radiobutton(f, text=text, value=value, variable=var, style="Seg.Toolbutton",
+                            takefocus=False, command=command).pack(side="left", padx=(0, 1))
+        return f
+
+    def bind_keys(self):
+        r = self.root
+        for key, d in (("Left", (-1, 0)), ("Right", (1, 0)), ("Up", (0, -1)), ("Down", (0, 1))):
+            r.bind(f"<{key}>", lambda e, d=d: self.key(lambda: self.nudge(*d, big=bool(e.state & 1))))
+        r.bind("<Prior>", lambda e: self.key(lambda: self.goto(-1)))
+        r.bind("<Next>", lambda e: self.key(lambda: self.goto(1)))
+        r.bind("<Control-0>", lambda e: self.zoom_fit())
+        r.bind("<Control-equal>", lambda e: self.zoom_by(1.25))
+        r.bind("<Control-minus>", lambda e: self.zoom_by(0.8))
+
+    def key(self, action):
+        if not isinstance(self.root.focus_get(), (tk.Entry, ttk.Entry, ttk.Combobox)):
+            action()
+
+    # ---- loading
+    def browse(self, which):
+        path = filedialog.askopenfilename(title=f"Choose PDF {'AB'[which]}", filetypes=[("PDF", "*.pdf"), ("All files", "*.*")])
+        if path:
+            self.load(which, path)
+
+    def on_drop(self, event, which):
+        files = []
+        for raw in self.root.tk.splitlist(event.data):
+            if raw.startswith("file://"):
+                raw = unquote(raw[7:])
+            if os.path.isfile(raw):
+                files.append(raw)
+        if len(files) >= 2:
+            self.load(0, files[0])
+            self.load(1, files[1])
+        elif files:
+            if which is None:
+                which = 0 if self.docs[0] is None else 1
+            self.load(which, files[0])
+        for z in self.zones:
+            z.highlight(False)
+        return event.action
+
+    def load(self, which, path):
+        name = os.path.basename(path)
+        try:
+            doc = fitz.open(path)
+            if not doc.is_pdf:
+                raise ValueError("not a PDF file")
+            if doc.needs_pass:
+                raise ValueError("password-protected PDFs are not supported")
+            if doc.page_count == 0:
+                raise ValueError("no pages")
+        except Exception as e:
+            self.zones[which].show(name, f"Can't open: {str(e).splitlines()[0][:60]}", error=True)
+            return
+        if self.docs[which] is not None:
+            self.docs[which].close()
+        self.docs[which], self.paths[which] = doc, path
+        self.cache[which].clear()
+        self.zones[which].show(name, f"{doc.page_count} page{'s' if doc.page_count != 1 else ''}")
+        self.docs_changed()
+
+    def swap(self):
+        for lst in (self.docs, self.paths, self.cache):
+            lst.reverse()
+        self.offsets = [[-dx, -dy] for dx, dy in self.offsets]
+        names = [(z.name.cget("text"), z.meta.cget("text"), z.meta.cget("fg") == C["bad"]) for z in self.zones]
+        for z, (n, m, bad) in zip(self.zones, reversed(names)):
+            z.show(n, m, bad)
+        self.refresh()
+
+    def docs_changed(self):
+        n = max((d.page_count for d in self.docs if d is not None), default=0)
+        self.offsets = [[0.0, 0.0] for _ in range(n)]     # a new file starts unshifted
+        self.page = min(self.page, max(n - 1, 0))
+        self.refresh()
+
+    # ---- rendering
+    def img(self, which, page, shift=(0.0, 0.0)):
+        doc = self.docs[which]
+        if doc is None:
+            return None
+        cache, key = self.cache[which], (page, tuple(shift))
+        if key not in cache:
+            if len(cache) > 8:
+                cache.pop(next(iter(cache)))
+            cache[key] = render(doc, page, PREVIEW_DPI, shift)
+        return cache[key]
+
+    def refresh(self):
+        if self._pending is None:
+            self._pending = self.root.after_idle(self.draw)
+
+    def sign(self):
+        return 1 if self.move.get() == "B" else -1
+
+    def draw(self):
+        self._pending = None
+        cv, p = self.canvas, self.page
+        cv.delete("all")
+        self.update_controls()
+        cw, ch = max(cv.winfo_width(), 1), max(cv.winfo_height(), 1)
+        if self.docs == [None, None]:
+            cv.create_text(cw / 2, ch / 2, fill=C["muted"], text="Drop two PDFs on A and B, or click them to browse")
+            cv.configure(scrollregion=(0, 0, cw, ch))
+            self.status.configure(text="Nothing loaded")
+            return
+        both = None not in self.docs
+        shift = tuple(self.offsets[p]) if both else (0.0, 0.0)
+        a, b = self.img(0, p), self.img(1, p, shift)
+        if both:
+            ca, cb, x0, y0 = compose(a, b)
+            diff_px = int(np.count_nonzero((ca != cb).any(axis=2)))
+            shown = {"diff": lambda: diff_image(ca, cb), "a": lambda: ca, "b": lambda: cb}[self.view.get()]()
+            fixed = a if self.move.get() == "B" else b       # the PDF that is not being moved stays put
+            fixed = fixed if fixed is not None else (a if a is not None else b)
+            ax, ay = fixed[1] - x0, fixed[2] - y0
+            note = f"{diff_px:,} px differ" if diff_px else "identical here"
+            if a is None or b is None:
+                note = f"only in {'B' if a is None else 'A'}"
+            if any(shift):
+                note += f"  ·  B shifted {shift[0]:+.2f}, {shift[1]:+.2f} pt"
+        else:
+            only = a if a is not None else b
+            shown, ax, ay = only[0], 0, 0
+            note = "load a second PDF to compare"
+        h, w = shown.shape[:2]
+        base_w = max(i[0].shape[1] for i in (a, b) if i is not None)
+        base_h = max(i[0].shape[0] for i in (a, b) if i is not None)
+        if self.fit:
+            self.eff = max(0.05, min(8.0, (cw - 2 * PAD) / base_w, (ch - 2 * PAD) / base_h))
+        else:
+            self.eff = self.zoom
+        z = self.eff
+        image = Image.fromarray(shown)
+        size = (max(1, round(w * z)), max(1, round(h * z)))
+        if size != image.size:
+            image = image.resize(size, Image.BILINEAR if z < 1 else Image.NEAREST)
+        self.photo = ImageTk.PhotoImage(image)
+        anchor_x = max(PAD, (cw - base_w * z) / 2)
+        anchor_y = max(PAD, (ch - base_h * z) / 2)
+        left, top = round(anchor_x - ax * z), round(anchor_y - ay * z)
+        cv.create_image(left, top, anchor="nw", image=self.photo)
+        cv.configure(scrollregion=(min(0, left - PAD), min(0, top - PAD),
+                                   max(cw, left + size[0] + PAD), max(ch, top + size[1] + PAD)))
+        self.zoom_lbl.configure(text=f"{z * 100:.0f}%")
+        n = max(d.page_count for d in self.docs if d is not None)
+        self.status.configure(text=f"Page {p + 1} of {n}  ·  {note}")
+
+    def update_controls(self):
+        n = max((d.page_count for d in self.docs if d is not None), default=0)
+        self.page_lbl.configure(text=f"{self.page + 1} / {n}" if n else "– / –")
+        self.prev_btn.state(["!disabled" if self.page > 0 else "disabled"])
+        self.next_btn.state(["!disabled" if self.page < n - 1 else "disabled"])
+        ready = None not in self.docs and self.export_q is None
+        self.export_btn.state(["!disabled" if ready else "disabled"])
+        if self.offsets:
+            s = self.sign()
+            x, y = self.offsets[self.page]
+            self.x_var.set(f"{s * x:.2f}")
+            self.y_var.set(f"{s * y:.2f}")
+
+    # ---- navigation and zoom
+    def goto(self, d):
+        n = max((x.page_count for x in self.docs if x is not None), default=0)
+        if 0 <= self.page + d < n:
+            self.page += d
+            self.refresh()
+
+    def zoom_by(self, f):
+        self.fit, self.zoom = False, max(0.05, min(8.0, self.eff * f))
+        self.refresh()
+
+    def zoom_fit(self):
+        self.fit = True
+        self.refresh()
+
+    def on_wheel(self, e):
+        up = e.delta > 0 if e.delta else e.num == 4
+        if e.state & 0x4:
+            self.zoom_by(1.1 if up else 1 / 1.1)
+        elif e.state & 0x1:
+            self.canvas.xview_scroll(-1 if up else 1, "units")
+        else:
+            self.canvas.yview_scroll(-1 if up else 1, "units")
+
+    # ---- shifting
+    def set_shift(self, x, y):
+        if self.offsets:
+            self.offsets[self.page] = [round(x, 3), round(y, 3)]
+            self.refresh()
+
+    def nudge(self, ux, uy, big=False):
+        if not self.offsets:
+            return
+        step = float(self.step.get()) * (10 if big else 1) * self.sign()
+        x, y = self.offsets[self.page]
+        self.set_shift(x + ux * step, y + uy * step)
+
+    def commit_entry(self, _=None):
+        try:
+            s = self.sign()
+            self.set_shift(s * float(self.x_var.get()), s * float(self.y_var.get()))
+        except ValueError:
+            self.update_controls()
+
+    def reset_page(self):
+        self.set_shift(0, 0)
+
+    def apply_all(self):
+        if self.offsets:
+            self.offsets = [list(self.offsets[self.page]) for _ in self.offsets]
+            self.refresh()
+
+    def on_press(self, e):
+        self.canvas.focus_set()
+        if e.state & 0x1 and self.offsets and None not in self.docs:
+            self._drag = (e.x, e.y, list(self.offsets[self.page]))
+            self.canvas.configure(cursor="fleur")
+        else:
+            self._drag = None
+            self.canvas.scan_mark(e.x, e.y)
+
+    def on_motion(self, e):
+        if self._drag:
+            x0, y0, (bx, by) = self._drag
+            k = 72 / PREVIEW_DPI / self.eff * self.sign()
+            self.set_shift(bx + (e.x - x0) * k, by + (e.y - y0) * k)
+        else:
+            self.canvas.scan_dragto(e.x, e.y, gain=1)
+
+    def on_release(self):
+        self._drag = None
+        self.canvas.configure(cursor="")
+
+    # ---- export
+    def export(self):
+        if self.export_q is not None or None in self.docs:
+            return
+        stem = lambda i: os.path.splitext(os.path.basename(self.paths[i]))[0]
+        out = filedialog.asksaveasfilename(
+            title="Save diff PDF", defaultextension=".pdf", filetypes=[("PDF", "*.pdf")],
+            initialdir=os.path.dirname(self.paths[0]), initialfile=f"{stem(0)}_vs_{stem(1)}_diff.pdf")
+        if not out:
+            return
+        self.export_q = queue.Queue()
+        self.update_controls()
+        args = (self.paths[0], self.paths[1], [tuple(o) for o in self.offsets], int(self.dpi.get()),
+                self.only_changed.get(), out, self.export_q.put)
+        threading.Thread(target=export_pdf, args=args, daemon=True).start()
+        self.root.after(80, self.poll_export)
+
+    def poll_export(self):
+        done = False
+        while not self.export_q.empty():
+            msg = self.export_q.get()
+            if msg[0] == "progress":
+                self.status.configure(text=f"Exporting page {msg[1] + 1} of {msg[2]}…")
+            elif msg[0] == "done":
+                pages, changed, path = msg[1:]
+                self.status.configure(text=f"Saved {os.path.basename(path)}  ·  {pages} page{'s' if pages != 1 else ''}, {changed} changed"
+                                      if pages else "No differences, nothing to export")
+                done = True
+            else:
+                self.status.configure(text=f"Export failed: {msg[1]}")
+                done = True
+        if done:
+            self.export_q = None
+            self.update_controls()
+        else:
+            self.root.after(80, self.poll_export)
+
+
+def main():
+    try:
+        fitz.TOOLS.mupdf_display_errors(False)
+    except Exception:
+        pass
+    dnd = False
+    try:
+        root = TkinterDnD.Tk()
+        dnd = True
+    except Exception:
+        root = tk.Tk()
+    App(root, dnd)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
