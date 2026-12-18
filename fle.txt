@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# File: __fle_v4.2.py
+# File: __fle_v4.3.py
 """
-__fle_v4.2.py - File List Editor v4.2
+__fle_v4.3.py - File List Editor v4.3
 An "Everything" (voidtools) style file list editor in Python.
 
-Run:      python __fle_v4.2.py            (or pythonw to hide the console)
-          python __fle_v4.2.py list.efu   (open a saved list in a tab)
+Run:      python __fle_v4.3.py            (or pythonw to hide the console)
+          python __fle_v4.3.py list.efu   (open a saved list in a tab)
 Needs:    Python 3.8+ with tkinter.
 Optional: pip install tkinterdnd2   (drag & drop; the app offers to install it)
 
@@ -37,6 +37,9 @@ The version after x.9 is (x+1).1: 1.9 -> 2.1, 2.9 -> 3.1 (never x.10 or x.0).
     Load... fills the box from any txt file (nothing is saved until Save or Run). The "Words not found"
     window has Save As... (writes the remaining words - found in none of the selected PDFs - to any file)
     and Use as Word List (makes them the saved list; the old one is kept as words_to_squares_previous.txt).
+* Move rows between tabs: drag the selected rows onto another tab's header (it lights up) and release. Only the
+  list entries move: nothing is copied or pasted, the files on disk are untouched, and Refresh will not bring
+  them back to the first tab. Dragging out of the window to other programs works as before.
 * Drag rows into other programs (Windows: copy only; to move files use Ctrl+X, Ctrl+V).
 * "T" button right of the search box: choose how see-through the window is.
 * "F" button next to Refresh: pick a ready-made pattern, then edit it.
@@ -99,7 +102,7 @@ PRESETS_FILE = os.path.join(DATA_DIR, "regex_presets.json")
 WORDS_FILE = os.path.join(DATA_DIR, "words_to_squares.txt")      # the saved list for Words to Squares
 WORDS_PREV_FILE = os.path.join(DATA_DIR, "words_to_squares_previous.txt")   # the list before "Use as Word List"
 TXT_TYPES = [("Text files", "*.txt"), ("All files", "*.*")]
-VERSION = "4.2"
+VERSION = "4.3"
 EPOCH_DIFF = 11644473600       # seconds between 1601-01-01 and 1970-01-01 (FILETIME)
 EFU_HEADER = "Filename,Size,Date Modified,Date Created,Attributes"
 # look of the squares made by "Words to Squares" only (Acrobat's property names; width 0 = no border;
@@ -1889,6 +1892,7 @@ class TabBar(tk.Canvas):
         super().__init__(parent, height=S(26), bg=BG, highlightthickness=0, bd=0)
         self.app, self.off, self.hover = app, 0, None
         self.drag, self.press_x = None, 0
+        self.drop = None                    # tab that rows are being dragged onto
         self.hits, self.plus_box = [], (0, 0)
         self.tw = self.avail = self.total = 0
         self.arrows = None                  # ((x0, x1), (x0, x1)) of the < > buttons while tabs overflow
@@ -1931,6 +1935,8 @@ class TabBar(tk.Canvas):
             self.create_rectangle(x0, S(3), x1, h, fill=TAB_ACTIVE if act else PANEL, outline="")
             if act:
                 self.create_rectangle(x0, S(3), x1, S(5), fill=ACCENT, outline="")
+            if d is self.drop:                             # rows are dragged here: release to move them
+                self.create_rectangle(x0 + 1, S(3) + 1, x1 - 1, h - 1, fill=HOVER, outline=ACCENT, width=2)
             tx = x0 + S(10)
             if d.dirty:
                 self.create_oval(tx, cy - S(3), tx + S(7), cy + S(4), fill=DIRTY, outline="")
@@ -1966,6 +1972,19 @@ class TabBar(tk.Canvas):
         elif x0 + tw - self.off > avail:
             self.off = x0 + tw - avail
         self.redraw()
+
+    def set_drop(self, doc):
+        if doc is not self.drop:
+            self.drop = doc
+            self.redraw()
+
+    def autoscroll(self, x):
+        """Rows dragged near an end of an overflowing strip: scroll it."""
+        S = self.app.S
+        step = -S(14) if x < S(24) else S(14) if x > self.avail - S(24) else 0
+        if self.arrows and step:
+            self.off += step
+            self.redraw()
 
     def _hit(self, x):
         for x0, x1, d in self.hits:
@@ -2212,6 +2231,7 @@ class App:
         self._collapse_on_release = None    # keep a multi-selection until the button is released
         self._drag_out = False              # True while rows are being dragged out of the window
         self._drag_count = 0
+        self._tabdrag = None                # rows being dragged onto another tab: {"uids", "doc", "over"}
         self._editor = None                 # inline rename box: (Entry widget, list entry)
         self._deferred = False              # a rebuild was postponed while renaming
         self.prune_on = bool(cfg.get("prune_deleted", True))
@@ -3408,6 +3428,8 @@ class App:
         return None
 
     def _release(self, ev):
+        if self._tabdrag:
+            return self._tab_drop(ev)
         iid, self._collapse_on_release = self._collapse_on_release, None
         if iid and not self._drag_out and self.tree.exists(iid):
             self.tree.selection_set(iid)              # plain click on one of several selected rows
@@ -3425,7 +3447,9 @@ class App:
         info = self._press_info
         if self._drag_out or self._editor or not info or info[2] != "cell" or not info[3]:
             return
-        if max(abs(ev.x - info[0]), abs(ev.y - info[1])) < self.S(6):
+        if not self._tabdrag and max(abs(ev.x - info[0]), abs(ev.y - info[1])) < self.S(6):
+            return
+        if len(self.docs) > 1 and self._tab_drag(ev):      # several tabs: the rows first travel inside the window
             return
         self._press_info = self._collapse_on_release = None
         paths = [os.path.normpath(e.path) for e in self.selected() if os.path.exists(e.path)]
@@ -3461,6 +3485,96 @@ class App:
                 self.flash(msg + (" by: " + target if target else ""), 9000)
 
         self.root.after(700, verdict)
+
+    def _in_our_window(self, x, y):
+        """True while the pointer is over this program's own window (not over another program's window on top)."""
+        if IS_WIN:
+            try:
+                from ctypes import wintypes
+                u32 = ctypes.WinDLL("user32")
+                u32.WindowFromPoint.argtypes, u32.WindowFromPoint.restype = [wintypes.POINT], ctypes.c_void_p
+                u32.GetAncestor.argtypes, u32.GetAncestor.restype = [ctypes.c_void_p, ctypes.c_uint], ctypes.c_void_p
+                point = wintypes.POINT()
+                u32.GetCursorPos(ctypes.byref(point))
+                return u32.GetAncestor(u32.WindowFromPoint(point), 2) == u32.GetAncestor(self.root.winfo_id(), 2)
+            except Exception:
+                pass
+        try:
+            return self.root.winfo_containing(x, y) is not None
+        except Exception:                                  # e.g. a drop-down list is open
+            return True
+
+    def _tab_under(self, x, y):
+        """The tab whose header is under the screen point (None when the pointer is not over a tab)."""
+        tb = self.tabbar
+        if 0 <= y - tb.winfo_rooty() < tb.winfo_height():
+            hit = tb._hit(x - tb.winfo_rootx())
+            return hit[0] if hit else None
+
+    def _tab_drag(self, ev):
+        """Rows dragged inside the window (several tabs open): the tab under the pointer lights up and a release there
+        moves the rows (_tab_drop). False when nothing is selected or once the pointer has left the window: then the
+        normal drag-out to other programs takes over."""
+        d = self._tabdrag
+        if d is None:
+            sel = [int(i) for i in self.tree.selection()]
+            if not sel:
+                return False
+            d = self._tabdrag = {"uids": sel, "doc": self.doc, "over": False}
+            self._collapse_on_release = None               # the selection stays as it is, whatever happens
+            self.tree.configure(cursor="hand2")
+        if not self._in_our_window(ev.x_root, ev.y_root):
+            self._tab_drag_end()
+            return False
+        over = self._tab_under(ev.x_root, ev.y_root)
+        over = None if over is d["doc"] else over
+        if over is not d["over"]:
+            d["over"] = over
+            self.tabbar.set_drop(over)
+            self.flash("Release to move %d item(s) to %s" % (len(d["uids"]), over.name) if over else
+                       "Drop on another tab to move %d item(s) there" % len(d["uids"]), 600000)
+        if 0 <= ev.y_root - self.tabbar.winfo_rooty() < self.tabbar.winfo_height():
+            self.tabbar.autoscroll(ev.x_root - self.tabbar.winfo_rootx())
+        return True
+
+    def _tab_drag_end(self):
+        self._tabdrag = None
+        self.tree.configure(cursor="")
+        self.tabbar.set_drop(None)
+
+    def _tab_drop(self, ev):
+        d, over = self._tabdrag, self._tab_under(ev.x_root, ev.y_root)
+        self._tab_drag_end()
+        self._press_info = self._collapse_on_release = None
+        if over and over is not d["doc"] and over in self.docs and d["doc"] in self.docs:
+            self.move_to_tab(d["doc"], over, d["uids"])
+        else:
+            self.flash("Nothing moved - release over another tab to move the rows", 3000)
+
+    def move_to_tab(self, src, dst, uids):
+        """Move list entries from one tab to another. Only the lists change: nothing is copied or pasted and the
+        files on disk are not touched."""
+        moving = [src.by_uid[u] for u in uids if u in src.by_uid]
+        if not moving or src is dst:
+            return
+        for x in moving:
+            src.removed.add(x.key)                         # Refresh of the first tab must not bring it back
+        self._drop_uids(src, {x.uid for x in moving})
+        fresh = [x for x in moving if x.key not in dst.index]
+        for x in fresh:                                    # the entry itself moves (its uid is unique in the program)
+            dst.entries.append(x)
+            dst.by_uid[x.uid] = x
+            dst.index.add(x.key)
+            dst.removed.discard(x.key)
+        if fresh:
+            dst.rev += 1
+            self.set_dirty(True, dst)
+        self.log_action("Move to tab", [x.path for x in moving], dst.name, "list entries only, files on disk untouched")
+        if src is self.doc:
+            self.rebuild()
+        self.tabbar.redraw()
+        self.flash("Moved %d item(s) to %s%s (files on disk untouched)" % (
+            len(moving), dst.name, ", %d already there" % (len(moving) - len(fresh)) if len(fresh) < len(moving) else ""))
 
     def _drag_init(self, ev):
         info = self._press_info
