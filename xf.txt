@@ -1,0 +1,2708 @@
+#!/usr/bin/env python3
+"""
+__xfdf_v1.1.py - XFDF Editor v1.1
+View and edit Adobe Acrobat XFDF files (form data and comments) as tables, like a spreadsheet,
+with the look, tabs and search of FLE DataBase.
+
+REVISION RULE: every revision shall increase the version inside the code (header,
+docstring, VERSION) AND in the filename (__xfdf_vX.Y.py).
+The version after x.9 is (x+1).1: 1.9 -> 2.1, 2.9 -> 3.1 (never x.10 or x.0).
+
+* An XFDF file has form values (<fields>) and comments / markup (<annots>). Each tab is one file,
+  and four views switch with the bar under the tabs (or Ctrl+1 .. Ctrl+4):
+    Fields       one row per form field: Field name, Value, Notes (rich text, several values ...)
+    Annotations  one row per comment / highlight / note, one column per attribute (page, title,
+                 subject, contents, date, color, rect, name ...). page counts from 0, as in the file.
+    Info         the linked PDF (f href), the document IDs, namespace, encoding, counts.
+    XML          the file exactly as it will be saved (read-only, to check).
+* Nothing is lost when you save: the file is kept as a lossless tree, so everything you did not
+  touch (namespaces, comments, rich text, appearance streams, line endings, indentation) is written
+  back character for character. Edited text is escaped properly. Before a save replaces the file the
+  result is parsed again; if it were not valid XML the file is left untouched. The first save of a
+  file in a session copies it to xfdf_data/backups.
+* Edit: F2, Enter or double-click a cell (Enter confirms, Shift+Enter = new line, Esc cancels).
+  Del clears the cell(s). Ctrl+V pastes from Excel (one value into several selected rows works).
+  Insert (or Edit menu) adds a field or a sticky note, Delete Row(s) removes rows. Ctrl+Z undoes.
+  The field name can be changed after its last dot. A field with several values shows one value per
+  line. Rich-text fields and comments ask before their formatting is replaced by plain text.
+  Values that would break an import (page, rect, color, opacity, flags, date) are refused.
+* Excel: Ctrl+C copies rows (paste into Excel), File > Show Rows in Excel (CSV) opens the shown rows
+  in the program for .csv files, File > Import Changes from CSV writes the changed cells of an edited
+  CSV back (rows are matched by Field name / name). Open in Default Viewer is in the Tab menu.
+* Search matches any cell and shows the whole row:  a b (both)   a|b (either)   !a (not)
+  "two words"   regex:^A\\d+   Column:text.  The drop-down next to the search box limits the search
+  to one column, the box under every title filters that column the same way (Tab = next box).
+  F button / Search menu: saved searches (searches.json).
+* Click a title to sort (the view only, the file keeps its order). Drag a title edge to resize
+  (double-click fits the column). F5 reloads, and a changed file reloads by itself.
+* Ctrl+Shift+S exports the shown rows as CSV. T = see-through window. Menu bar: File, Edit,
+  Search, View (Always on Top), Tab, Help > About.
+* history.csv in xfdf_data records opened, saved and exported files.
+Run:  python __xfdf_v1.1.py [file.xfdf ...]
+"""
+import codecs
+import csv
+import ctypes
+from bisect import bisect_right
+import io
+import json
+import importlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+import tkinter as tk
+import tkinter.font as tkfont
+from tkinter import filedialog, messagebox, simpledialog, ttk
+from xml.parsers import expat
+
+APP, VERSION = "XFDF Editor", "1.1"
+IS_WIN = sys.platform == "win32"
+DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "xfdf_data")
+SESSION_FILE = os.path.join(DATA_DIR, "session.json")
+HISTORY_FILE = os.path.join(DATA_DIR, "history.csv")
+SEARCHES_FILE = os.path.join(DATA_DIR, "searches.json")
+SHOW_LIMIT = 200000           # rows listed at once; narrow the search to see the rest
+sys.setrecursionlimit(max(5000, sys.getrecursionlimit()))
+
+BG, PANEL, HOVER = "#1e1f22", "#2b2d30", "#3a3c41"
+FIELD, BORDER, FG, MUTED = "#26282b", "#43454a", "#dfe1e5", "#868a91"
+SEL, ACCENT, STRIPE = "#2b5797", "#4a88f0", "#222427"
+FOLDER_FG, MISSING_FG = "#e0c27a", "#b06060"
+TAB_ACTIVE, DIRTY = "#34373c", "#e0a050"
+FILTER_ON = "#27395a"                      # filter box that has text in it
+
+
+def dark_titlebar(win):
+    if not IS_WIN:
+        return
+    try:
+        import ctypes
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+        val = ctypes.c_int(1)
+        for attr in (20, 19):
+            if ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                    hwnd, attr, ctypes.byref(val), ctypes.sizeof(val)) == 0:
+                break
+    except Exception:
+        pass
+
+
+def enable_dark_menus():
+    """Ask Windows 10/11 to draw native popup menus dark (best effort)."""
+    if not IS_WIN:
+        return
+    try:
+        ux = ctypes.WinDLL("uxtheme")
+        set_mode = ux[135]                       # SetPreferredAppMode
+        set_mode.argtypes, set_mode.restype = [ctypes.c_int], ctypes.c_int
+        set_mode(2)                              # ForceDark
+        ux[136]()                                # FlushMenuThemes
+    except Exception:
+        pass
+
+
+def make_root():
+    """Create the Tk root, using tkinterdnd2 for drag & drop when available."""
+    def try_dnd():
+        from tkinterdnd2 import TkinterDnD, DND_FILES
+        return TkinterDnD.Tk(), DND_FILES
+    try:
+        return try_dnd()
+    except Exception:
+        pass
+    tmp = tk.Tk()
+    tmp.withdraw()
+    if messagebox.askyesno(APP, "Drag & drop needs the small 'tkinterdnd2' package.\n\n"
+                                "Install it now with pip?"):
+        try:
+            subprocess.check_call([sys.executable, "-m", "pip", "install", "tkinterdnd2"],
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL)
+            importlib.invalidate_caches()
+            tmp.destroy()
+            return try_dnd()
+        except Exception as ex:
+            messagebox.showwarning(APP, "Could not install tkinterdnd2:\n%s\n\n"
+                                        "Drag & drop is disabled (use the menu to add files)." % ex)
+    try:
+        tmp.destroy()
+    except Exception:
+        pass
+    return tk.Tk(), None
+
+
+class TabBar(tk.Canvas):
+    """Notepad++ style tab strip: a close button on every tab, + for a new one and
+    < > scroll buttons (shown only when the tabs do not fit the window)."""
+
+    def __init__(self, parent, app):
+        S = app.S
+        super().__init__(parent, height=S(26), bg=BG, highlightthickness=0, bd=0)
+        self.app, self.off, self.hover = app, 0, None
+        self.drag, self.press_x = None, 0
+        self.hits, self.plus_box = [], (0, 0)
+        self.tw = self.avail = self.total = 0
+        self.arrows = None                  # ((x0, x1), (x0, x1)) of the < > buttons while tabs overflow
+        self.xfont = tkfont.Font(family=app.font.actual("family"), size=12)
+        for seq, fn in (("<Configure>", lambda e: self.redraw()), ("<Button-1>", self._click),
+                        ("<B1-Motion>", self._drag), ("<ButtonRelease-1>", self._drop),
+                        ("<Button-2>", self._middle), ("<Button-3>", self._right),
+                        ("<Double-1>", self._double), ("<Motion>", self._motion),
+                        ("<Leave>", lambda e: self._set_hover(None)),
+                        ("<MouseWheel>", lambda e: self._scroll(-1 if e.delta > 0 else 1)),
+                        ("<Button-4>", lambda e: self._scroll(-1)),
+                        ("<Button-5>", lambda e: self._scroll(1))):
+            self.bind(seq, fn)
+
+    def _geom(self):
+        S, n, w = self.app.S, len(self.app.docs), self.winfo_width()
+        room = max(S(80), w - S(30))                       # strip width, room kept for the +
+        tw = max(S(90), min(S(128), room // max(1, n)))
+        total = tw * n
+        ov = total > room
+        avail = max(S(80), room - S(40)) if ov else room   # the < > buttons take S(40) on overflow
+        self.off = max(0, min(self.off, max(0, total - avail)))
+        self.tw, self.avail, self.total = tw, avail, total
+        self.arrows = ((w - S(40), w - S(20)), (w - S(20), w)) if ov else None
+        return tw, avail, total
+
+    def redraw(self):
+        a, S = self.app, self.app.S
+        self.delete("all")
+        h = S(26)
+        tw, avail, total = self._geom()
+        self.hits = []
+        cy = (S(5) + h) // 2
+        for i, d in enumerate(a.docs):
+            x0 = i * tw - self.off
+            x1 = x0 + tw - S(2)
+            if x1 < 0 or x0 > avail:
+                continue
+            act = d is a.doc
+            self.create_rectangle(x0, S(3), x1, h, fill=TAB_ACTIVE if act else PANEL, outline="")
+            if act:
+                self.create_rectangle(x0, S(3), x1, S(5), fill=ACCENT, outline="")
+            tx = x0 + S(10)
+            if d.dirty:
+                self.create_oval(tx, cy - S(3), tx + S(7), cy + S(4), fill=DIRTY, outline="")
+                tx += S(12)
+            label = a.elide_right(d.name, x1 - S(26) - tx)
+            self.create_text(tx, cy, text=label, anchor="w", font=a.font,
+                             fill=FG if act else MUTED)
+            if self.hover == (d, True):
+                self.create_rectangle(x1 - S(22), cy - S(9), x1 - S(4), cy + S(9), fill=HOVER, outline="")
+            self.create_text(x1 - S(13), cy - S(1), text="\u00d7", font=self.xfont,
+                             fill=FG if act or self.hover == (d, True) else MUTED)
+            self.hits.append((x0, x1, d))
+        px = min(total - self.off, avail) + S(4)
+        self.plus_box = (px, px + S(24))
+        if self.arrows:                                    # hide tab parts sticking out, draw < >
+            self.create_rectangle(avail, 0, self.winfo_width(), h, fill=BG, outline="")
+        self.create_text(px + S(12), cy, text="+", font=self.xfont, fill=MUTED)
+        for k, (b0, b1) in enumerate(self.arrows or ()):
+            on = self.off > 0 if k == 0 else self.off < total - avail
+            self.create_rectangle(b0, S(3), b1 - S(1), h, outline="",
+                                  fill=HOVER if on and self.hover == ("arrow", k) else PANEL)
+            cx, sg = (b0 + b1 - S(1)) // 2, (1, -1)[k]
+            self.create_polygon(cx + sg * S(2), cy - S(4), cx + sg * S(2), cy + S(4), cx - sg * S(3), cy,
+                                fill=FG if on else BORDER, outline="")
+
+    def see(self, doc):
+        if doc not in self.app.docs:
+            return
+        tw, avail, _ = self._geom()
+        x0 = self.app.docs.index(doc) * tw
+        if x0 - self.off < 0:
+            self.off = x0
+        elif x0 + tw - self.off > avail:
+            self.off = x0 + tw - avail
+        self.redraw()
+
+    def _hit(self, x):
+        for x0, x1, d in self.hits:
+            if x0 <= x <= x1 and x < self.avail:
+                return d, x >= x1 - self.app.S(22)
+        return None
+
+    def _set_hover(self, h):
+        if h != self.hover:
+            self.hover = h
+            self.redraw()
+
+    def _arrow(self, x):
+        """0 / 1 when x is over the < / > button, else None."""
+        for k, (b0, b1) in enumerate(self.arrows or ()):
+            if b0 <= x < b1:
+                return k
+        return None
+
+    def _motion(self, e):
+        k = self._arrow(e.x)
+        self._set_hover(self._hit(e.x) if k is None else ("arrow", k))
+
+    def _scroll(self, direction):
+        self.off = max(0, self.off + direction * self.app.S(60))
+        self.redraw()
+
+    def _step(self, direction):
+        """< > buttons: move to the previous / next tab boundary (redraw clamps the end)."""
+        tw = self.tw
+        self.off = (self.off - 1) // tw * tw if direction < 0 else (self.off // tw + 1) * tw
+        self.redraw()
+
+    def _click(self, e):
+        k, hit = self._arrow(e.x), self._hit(e.x)
+        self.drag, self.press_x = None, e.x
+        if k is not None:
+            self._step(1 if k else -1)
+        elif hit:
+            self.hover = None
+            if hit[1]:
+                self.app.close_doc(hit[0])
+            else:
+                self.app.switch_to(hit[0])
+                self.drag = hit[0]
+        elif self.plus_box[0] <= e.x <= self.plus_box[1]:
+            self.app.new_tab()
+
+    def _drag(self, e):
+        docs, S = self.app.docs, self.app.S
+        if self.drag not in docs or abs(e.x - self.press_x) < S(5):
+            return
+        self.press_x = -10000                          # threshold passed, now follow the mouse
+        self.configure(cursor="sb_h_double_arrow")
+        if self.arrows:                                # scroll when dragged to an edge
+            if e.x < S(12):
+                self.off -= S(16)
+            elif e.x > self.avail - S(12):
+                self.off += S(16)
+            self._geom()
+        x = max(0, min(e.x, self.avail - 1))
+        i = max(0, min((x + self.off) // self.tw, len(docs) - 1))
+        if docs[i] is not self.drag:
+            docs.remove(self.drag)
+            docs.insert(i, self.drag)
+        self.redraw()
+
+    def _drop(self, e):
+        self.drag = None
+        self.configure(cursor="")
+
+    def _middle(self, e):
+        hit = self._hit(e.x)
+        if hit:
+            self.hover = None
+            self.app.close_doc(hit[0])
+
+    def _right(self, e):
+        hit = self._hit(e.x)
+        if hit:
+            self.app.show_tab_menu(hit[0], e)
+
+    def _double(self, e):
+        if not self._hit(e.x) and self._arrow(e.x) is None and not self.plus_box[0] <= e.x <= self.plus_box[1]:
+            self.app.new_tab()
+
+
+QUERY_RE = re.compile(r'(?:[^\s"]|"[^"]*"?)+')
+
+
+def _hit(c, test, row, blob):
+    if c is None:
+        return bool(test(blob))
+    if c == "any":
+        return any(test(x.lower()) for x in row)
+    return bool(test(row[c].lower()))
+
+
+def compile_query(text, heads, col=None, lock=False):
+    """Row test from the search text. col = restrict to one column index (None = all).
+    lock = a Column:text prefix may not move the test to another column (column filters)."""
+    low = [h.lower() for h in heads]
+    terms = []
+    for tok in QUERY_RE.findall(text):
+        alts = []
+        for alt in ([tok] if '"' in tok else tok.split("|")):
+            neg = alt.startswith("!") and len(alt) > 1
+            alt = alt[1:] if neg else alt
+            c = col
+            head, sep, rest = alt.partition(":")
+            if sep and rest and not lock and head.lower() in low:      # Column:text
+                c, alt = low.index(head.lower()), rest
+            alt = alt.replace('"', "").lower()
+            if not alt:
+                continue
+            if alt.startswith("regex:"):
+                try:
+                    rx = re.compile(alt[6:], re.I)
+                except re.error:
+                    continue
+                test = rx.search
+                c = "any" if c is None else c           # regex: tried on each cell
+            else:
+                test = lambda t, n=alt: n in t
+            alts.append((neg, c, test))
+        if alts:
+            terms.append(alts)
+
+    def ok(row, blob):
+        for alts in terms:
+            if not any(neg != _hit(c, test, row, blob) for neg, c, test in alts):
+                return False
+        return True
+    return ok
+
+
+
+
+# ====================================================================== XML engine
+# A lossless XML tree: every element remembers the exact text it was read from, so whatever
+# you do not edit is written back character for character (namespaces, prefixes, comments,
+# rich text, base64 appearance streams, line endings, indentation ...).
+
+class XMLError(Exception):
+    pass
+
+
+class EditError(Exception):
+    """A value that cannot be written without breaking the file."""
+
+
+class RichError(Exception):
+    """The edit would replace rich-text formatting."""
+
+
+TOKEN_RE = re.compile(
+    r'<!--.*?-->|<!\[CDATA\[.*?\]\]>|<\?.*?\?>|<!DOCTYPE(?:[^>\[]|\[.*?\])*>'
+    r'|</[^<>]*>|<(?:[^<>"\']|"[^"]*"|\'[^\']*\')*>|[^<]+', re.S)
+ATTR_RE = re.compile(r'([^\s=/<>"\']+)\s*=\s*(?:"([^"]*)"|\'([^\']*)\')')
+ENT_RE = re.compile(r"&(#x[0-9A-Fa-f]+|#[0-9]+|lt|gt|amp|quot|apos);")
+INVALID_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+_ENT = {"lt": "<", "gt": ">", "amp": "&", "quot": '"', "apos": "'"}
+
+
+def _ent(m):
+    g = m.group(1)
+    if g[0] != "#":
+        return _ENT[g]
+    try:
+        return chr(int(g[2:], 16) if g[1] in "xX" else int(g[1:]))
+    except (ValueError, OverflowError):
+        return m.group(0)
+
+
+def dec_text(raw):
+    """Text as an XML parser reads it: line ends become \\n, &#13; stays a real CR."""
+    return ENT_RE.sub(_ent, raw.replace("\r\n", "\n").replace("\r", "\n"))
+
+
+def dec_attr(raw):
+    raw = raw.replace("\r\n", "\n")
+    return ENT_RE.sub(_ent, raw.replace("\n", " ").replace("\r", " ").replace("\t", " "))
+
+
+def enc_text(s, nl="\n"):
+    """Escape text for element content. nl = how a line break is written in the file."""
+    s = INVALID_RE.sub("", s).replace("\r\n", "\n").replace("\r", "\n")
+    s = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    if nl == "\r":
+        return s.replace("\n", "&#13;")
+    if nl == "\r\n":
+        return s.replace("\n", "&#13;\n")
+    return s
+
+
+def esc_attr(v, q='"'):
+    v = INVALID_RE.sub("", v)
+    v = v.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    v = v.replace(q, "&quot;" if q == '"' else "&apos;")
+    return v.replace("\r", "&#13;").replace("\n", "&#10;").replace("\t", "&#9;")
+
+
+def tok_text(tok):
+    if tok.startswith("<!--") or tok.startswith("<?"):
+        return ""
+    if tok.startswith("<![CDATA["):
+        return tok[9:-3].replace("\r\n", "\n").replace("\r", "\n")
+    return dec_text(tok)
+
+
+class XNode:
+    __slots__ = ("tag", "attrs", "kids", "raw_open", "raw_close", "selfclose", "dirty", "parent")
+
+    def __init__(self, tag, attrs=None, kids=None, raw_open=None, selfclose=False):
+        self.tag, self.attrs, self.kids = tag, attrs if attrs is not None else [], kids if kids is not None else []
+        self.raw_open, self.raw_close, self.selfclose = raw_open, None, selfclose
+        self.dirty, self.parent = raw_open is None, None
+
+    local = property(lambda s: s.tag.rpartition(":")[2])
+
+    def get(self, name, default=""):
+        for a in self.attrs:
+            if a[0] == name:
+                return a[1]
+        return default
+
+    def elems(self, name=None):
+        return [k for k in self.kids if isinstance(k, XNode) and (name is None or k.local == name)]
+
+    def first(self, name):
+        for k in self.kids:
+            if isinstance(k, XNode) and k.local == name:
+                return k
+        return None
+
+    def text(self):
+        return "".join(tok_text(k) for k in self.kids if isinstance(k, str))
+
+    def open_tag(self):
+        if self.raw_open is not None and not self.dirty:
+            return self.raw_open
+        s = "<" + self.tag + "".join(" %s=%s%s%s" % (n, q, esc_attr(v, q), q) for n, v, q in self.attrs)
+        return s + ("/>" if self.selfclose and not self.kids else ">")
+
+    def write(self, out):
+        out.append(self.open_tag())
+        if self.selfclose and not self.kids:
+            return
+        for k in self.kids:
+            if isinstance(k, str):
+                out.append(k)
+            else:
+                k.write(out)
+        out.append(self.raw_close if self.raw_close is not None else "</%s>" % self.tag)
+
+
+class XTree:
+    def __init__(self, pre, root, post):
+        self.pre, self.root, self.post = pre, root, post
+
+    def dump(self):
+        out = list(self.pre)
+        self.root.write(out)
+        out.extend(self.post)
+        return "".join(out)
+
+
+def parse_xml(text):
+    pre, post, stack, root, pos = [], [], [], None, 0
+    for m in TOKEN_RE.finditer(text):
+        if m.start() != pos:
+            raise XMLError("Cannot read the file near character %d" % pos)
+        pos = m.end()
+        tok = m.group()
+        if tok.startswith("</"):
+            if not stack or stack[-1].tag != tok[2:-1].strip():
+                raise XMLError("Mismatched closing tag %s" % tok)
+            stack.pop().raw_close = tok
+        elif tok[0] == "<" and not tok.startswith(("<!", "<?")):
+            head = re.match(r"<([^\s/>]+)", tok)
+            attrs = [[a.group(1), dec_attr(a.group(2) if a.group(2) is not None else a.group(3)),
+                      '"' if a.group(2) is not None else "'"] for a in ATTR_RE.finditer(tok[head.end():])]
+            node = XNode(head.group(1), attrs, None, tok, tok.endswith("/>"))
+            if stack:
+                node.parent = stack[-1]
+                stack[-1].kids.append(node)
+            elif root is None:
+                root = node
+            else:
+                raise XMLError("More than one root element")
+            if not node.selfclose:
+                stack.append(node)
+        elif stack:
+            stack[-1].kids.append(tok)
+        else:
+            (pre if root is None else post).append(tok)
+    if pos != len(text) or stack or root is None:
+        raise XMLError("The XML is incomplete")
+    return XTree(pre, root, post)
+
+
+def check_xml(data):
+    """None when data (bytes) is well-formed, namespace-correct XML, else a message."""
+    p = expat.ParserCreate(None, " ")
+    try:
+        p.Parse(data, True)
+    except expat.ExpatError as ex:
+        return "%s (line %d, column %d)" % (expat.ErrorString(ex.code), ex.lineno, ex.offset + 1)
+    return None
+
+
+def decode_file(raw):
+    """bytes -> (text, python codec, BOM bytes)."""
+    for bom, enc in ((codecs.BOM_UTF8, "utf-8"), (codecs.BOM_UTF16_LE, "utf-16-le"),
+                     (codecs.BOM_UTF16_BE, "utf-16-be")):
+        if raw.startswith(bom):
+            return raw[len(bom):].decode(enc), enc, bom
+    m = re.match(rb'\s*<\?xml[^>]*?encoding\s*=\s*["\']([\w.\-]+)["\']', raw)
+    enc = m.group(1).decode("ascii") if m else "utf-8"
+    codecs.lookup(enc)
+    return raw.decode(enc), enc, b""
+
+
+# --------------------------------------------------------------- editing a tree
+def _is_ws(k):
+    return isinstance(k, str) and not k.strip()
+
+
+def _idx(parent, node):
+    for i, k in enumerate(parent.kids):
+        if k is node:
+            return i
+    raise ValueError("node not in parent")
+
+
+def _open_up(n):
+    """An empty <a/> that is about to get content becomes <a>...</a>."""
+    if n.selfclose:
+        n.selfclose, n.dirty, n.raw_close = False, True, None
+
+
+def lead_ws(n):
+    p = n.parent
+    if p is None:
+        return ""
+    i = _idx(p, n)
+    return p.kids[i - 1] if i and _is_ws(p.kids[i - 1]) else ""
+
+
+def _habit(n):
+    """Whitespace this element puts before its children; '' = compact; None = no children yet."""
+    els = n.elems()
+    if not els:
+        return None
+    for i, k in enumerate(n.kids):
+        if i and isinstance(k, XNode) and _is_ws(n.kids[i - 1]):
+            return n.kids[i - 1]
+    return ""
+
+
+def child_ws(parent):
+    """The whitespace that normally sits in front of a child of parent ('' = compact XML)."""
+    h = _habit(parent)
+    if h is not None:
+        return h
+    own = lead_ws(parent)
+    for s in (parent.parent.elems(parent.local) if parent.parent is not None else ()):
+        h = _habit(s) if s is not parent else None      # an empty element copies its siblings
+        if h is not None:
+            base = lead_ws(s)
+            return own + h[len(base):] if h and h.startswith(base) else h
+    if parent.parent is None:
+        return "\n  "
+    if _habit(parent.parent) == "":
+        return ""
+    return own + ("\t" if "\t" in own else "  ") if "\n" in own else ""
+
+
+def insert_child(parent, new, before=None):
+    ws = child_ws(parent)
+    new.parent = parent
+    _open_up(parent)
+    kids, elems = parent.kids, parent.elems()
+    if before is not None:
+        i = _idx(parent, before)
+        kids[i:i] = [new, ws]
+    elif elems:
+        i = _idx(parent, elems[-1]) + 1
+        kids[i:i] = [ws, new]
+    else:
+        close = lead_ws(parent) if ws else ""
+        kids[:] = [k for k in kids if not _is_ws(k)] + [ws, new, close]
+
+
+def remove_child(parent, node):
+    i = _idx(parent, node)
+    del parent.kids[i]
+    if i and _is_ws(parent.kids[i - 1]):
+        del parent.kids[i - 1]
+    if all(_is_ws(k) for k in parent.kids):
+        parent.kids[:] = []
+
+
+def new_el(parent, local, attrs=(), text=None, selfclose=False):
+    pre = parent.tag.rpartition(":")[0]
+    n = XNode((pre + ":" if pre else "") + local, [[k, v, '"'] for k, v in attrs])
+    n.selfclose = selfclose
+    if text:
+        n.kids = [text]
+    return n
+
+
+def set_text(n, s, nl="\n"):
+    _open_up(n)
+    n.kids = [enc_text(s, nl)] if s else []
+
+
+def set_attr(n, name, value):
+    for a in n.attrs:
+        if a[0] == name:
+            if value == "":
+                n.attrs.remove(a)
+            elif a[1] == value:
+                return
+            else:
+                a[1] = value
+            n.dirty = True
+            return
+    if value != "":
+        n.attrs.append([name, value, '"'])
+        n.dirty = True
+
+
+def rich_plain(n):
+    """The plain text of a rich-text element (paragraphs on separate lines)."""
+    parts = []
+
+    def walk(x):
+        has_el = bool(x.elems())
+        for k in x.kids:
+            if isinstance(k, str):
+                t = tok_text(k)
+                if t.strip() or not has_el:
+                    parts.append(t)
+            else:
+                if k.local == "br":
+                    parts.append("\n")
+                walk(k)
+                if k.local in ("p", "div", "li"):
+                    parts.append("\n")
+    walk(n)
+    return "".join(parts).rstrip("\n")
+
+
+def nl_style(*texts):
+    for t in texts:
+        if "\r\n" in t:
+            return "\r\n"
+        if "\r" in t:
+            return "\r"
+    return None
+
+
+def show_nl(t):
+    return t.replace("\r\n", "\n").replace("\r", "\n")
+
+
+# ================================================================ XFDF model
+SECTIONS = ("f", "ids", "fields", "annots")
+PREF = ("page", "title", "subject", "contents", "date", "creationdate", "color", "rect", "name", "flags")
+FLAGS = {"invisible", "hidden", "print", "nozoom", "norotate", "noview", "readonly", "locked",
+         "togglenoview", "lockedcontents"}
+NUM_LIST = re.compile(r"\s*-?\d+(\.\d+)?(\s*,\s*-?\d+(\.\d+)?)*\s*$")
+
+
+def section(tree, name, create=False, selfclose=False):
+    root = tree.root
+    n = root.first(name)
+    if n is None and create:
+        n = new_el(root, name, selfclose=selfclose)
+        later = [root.first(s) for s in SECTIONS[SECTIONS.index(name) + 1:]]
+        insert_child(root, n, next((x for x in later if x is not None), None))
+    return n
+
+
+def field_texts(n):
+    vals, rich = n.elems("value"), n.first("value-richtext")
+    if vals:
+        return [v.text() for v in vals]
+    return [rich_plain(rich)] if rich is not None else []
+
+
+def set_field_value(n, text, allow_rich):
+    vals, rich = n.elems("value"), n.first("value-richtext")
+    if rich is not None and not allow_rich:
+        raise RichError()
+    nl = nl_style(*field_texts(n)) or "\r"
+    parts = text.split("\n") if len(vals) > 1 else [text]
+    for i, part in enumerate(parts):
+        if i < len(vals):
+            set_text(vals[i], part, nl)
+            continue
+        v = new_el(n, "value", text=enc_text(part, nl))
+        if vals:                                        # right after the last value
+            els = n.elems()
+            j = [k for k, e in enumerate(els) if e is vals[-1]][0]
+            at = els[j + 1] if j + 1 < len(els) else None
+        else:                                           # before rich text / sub-fields
+            subs = n.elems("field")
+            at = rich if rich is not None else (subs[0] if subs else None)
+        insert_child(n, v, at)
+        vals.append(v)
+    for extra in vals[len(parts):]:
+        remove_child(n, extra)
+    if rich is not None:
+        remove_child(n, rich)
+
+
+def set_contents(n, text, allow_rich):
+    c, rich = n.first("contents"), n.first("contents-richtext")
+    if rich is not None and not allow_rich:
+        raise RichError()
+    nl = nl_style(c.text() if c is not None else "") or "\n"
+    if c is None:
+        c = new_el(n, "contents")
+        insert_child(n, c, n.elems()[0] if n.elems() else None)
+    set_text(c, text, nl)
+    if rich is not None:
+        remove_child(n, rich)
+
+
+def annot_contents(n):
+    c, rich = n.first("contents"), n.first("contents-richtext")
+    if c is not None:
+        return c.text()
+    return rich_plain(rich) if rich is not None else ""
+
+
+def remove_node(node):
+    """Remove an element; groups left empty by it go too."""
+    p = node.parent
+    remove_child(p, node)
+    while p is not None and p.local == "field" and not p.elems():
+        gp = p.parent
+        remove_child(gp, p)
+        p = gp
+
+
+def validate_attr(name, v):
+    if name == "page" and not re.fullmatch(r"\d+", v):
+        raise EditError("page must be a whole number, counted from 0 (0 = first page).")
+    if name in ("rect", "inner-rect") and not (NUM_LIST.match(v) and len(v.split(",")) == 4):
+        raise EditError("%s needs four numbers separated by commas, e.g. 100,100,200,150." % name)
+    if name in ("coords", "vertices") and v and not NUM_LIST.match(v):
+        raise EditError("%s must be numbers separated by commas." % name)
+    if name in ("color", "interior-color") and v and not re.fullmatch(r"#[0-9A-Fa-f]{6}", v):
+        raise EditError("%s must look like #FFFF00." % name)
+    if name == "opacity" and v:
+        try:
+            ok = 0 <= float(v) <= 1
+        except ValueError:
+            ok = False
+        if not ok:
+            raise EditError("opacity must be a number from 0 to 1.")
+    if name in ("date", "creationdate") and v and not re.fullmatch(r"D:\d{4,14}.*", v):
+        raise EditError("%s must look like D:20240131093000+09'00'." % name)
+    if name == "flags" and v:
+        bad = [x for x in v.replace(" ", "").split(",") if x.lower() not in FLAGS]
+        if bad:
+            raise EditError("Unknown flag(s): %s\nAllowed: %s" % (", ".join(bad), ", ".join(sorted(FLAGS))))
+    if name in ("page", "rect") and not v:
+        raise EditError("%s cannot be empty." % name)
+
+
+def pdf_date(t=None):
+    t = time.localtime(t)
+    off = -(time.altzone if t.tm_isdst > 0 else time.timezone)
+    return time.strftime("D:%Y%m%d%H%M%S", t) + "%s%02d'%02d'" % ("+" if off >= 0 else "-", abs(off) // 3600, abs(off) // 60 % 60)
+
+
+def _one_line(v):
+    return v.replace("\r", " ").replace("\n", " ").strip()
+
+
+def rename_field(t, r, node, value):
+    full, leaf = t.rows[r][0], node.get("name")
+    prefix = full[:len(full) - len(leaf)]
+    value = _one_line(value)
+    if not value.startswith(prefix):
+        raise EditError("Only the last part of the name can be changed.\nKeep the start: %s" % prefix)
+    if not value[len(prefix):]:
+        raise EditError("The field name cannot be empty.")
+    if value != full and any(row[0] == value for i, row in enumerate(t.rows) if i != r):
+        raise EditError("A field called '%s' already exists." % value)
+    set_attr(node, "name", value[len(prefix):])
+
+
+def set_annot_attr(tree, node, name, value):
+    v = _one_line(value)
+    validate_attr(name, v)
+    if name == "name":
+        if not v:
+            raise EditError("name cannot be empty: it identifies the annotation.")
+        old, sec = node.get("name"), tree.root.first("annots")
+        if any(a is not node and a.get("name") == v for a in sec.elems()):
+            raise EditError("Another annotation already has the name '%s'." % v)
+        for a in sec.elems():                           # keep replies attached
+            if old and a.get("inreplyto") == old:
+                set_attr(a, "inreplyto", v)
+    set_attr(node, name, v)
+
+
+def set_info(tree, key, value):
+    name, attr = key.split(".")
+    v = _one_line(value)
+    n = tree.root.first(name)
+    if n is None:
+        if not v:
+            return
+        n = section(tree, name, True, selfclose=True)
+    set_attr(n, attr, v)
+
+
+def edit_cell(d, t, r, c, value, allow_rich=False):
+    """Write one cell back into the tree. Raises EditError / RichError, never half-edits."""
+    if not t.can_edit(r, c):
+        raise EditError("This cell is read-only.")
+    key, value = t.keys[c], INVALID_RE.sub("", value)
+    if t.kind == "fields":
+        if key == "name":
+            rename_field(t, r, t.nodes[r], value)
+        else:
+            set_field_value(t.nodes[r], value, allow_rich)
+    elif t.kind == "annots":
+        if key == "@contents":
+            set_contents(t.nodes[r], value, allow_rich)
+        else:
+            set_annot_attr(d.tree, t.nodes[r], key, value)
+    else:
+        set_info(d.tree, t.nodes[r], value)         # info rows carry their key in nodes
+
+
+def add_field(tree, taken, full, after=None):
+    """New <field> (with an empty value) for a dotted name; groups are created as needed."""
+    segs = full.split(".")
+    if full in taken:
+        raise EditError("A field called '%s' already exists." % full)
+    if not all(s.strip() for s in segs):
+        raise EditError("The name has an empty part (check for '..' or a dot at the start or end).")
+    parent = section(tree, "fields", create=True)
+    for seg in segs[:-1]:
+        nxt = next((k for k in parent.elems("field") if k.get("name") == seg), None)
+        if nxt is None:
+            nxt = new_el(parent, "field", [("name", seg)])
+            insert_child(parent, nxt)
+        elif nxt.first("value") is not None or nxt.first("value-richtext") is not None:
+            raise EditError("'%s' is a field with its own value and cannot hold sub-fields." % seg)
+        parent = nxt
+    leaf = new_el(parent, "field", [("name", segs[-1])])
+    v = new_el(leaf, "value")
+    leaf.kids, v.parent = [v], leaf
+    before = None
+    if after is not None and after.parent is parent:
+        els = parent.elems()
+        j = [i for i, e in enumerate(els) if e is after][0]
+        before = els[j + 1] if j + 1 < len(els) else None
+    insert_child(parent, leaf, before)
+    return leaf
+
+
+def add_note(tree, after, page, author):
+    """New sticky note (<text>) annotation."""
+    sec = section(tree, "annots", create=True)
+    now = pdf_date()
+    n = new_el(sec, "text", [("color", "#FFFF00"), ("creationdate", now), ("date", now),
+                             ("flags", "print,nozoom,norotate"), ("icon", "Comment"),
+                             ("name", str(uuid.uuid4())), ("page", page), ("rect", "36,736,56,756"),
+                             ("subject", "Note"), ("title", author)])
+    c = new_el(n, "contents")
+    n.kids, c.parent = [c], n
+    before = None
+    if after is not None and after.parent is sec:
+        els = sec.elems()
+        j = [i for i, e in enumerate(els) if e is after][0]
+        before = els[j + 1] if j + 1 < len(els) else None
+    insert_child(sec, n, before)
+    return n
+
+
+def attached(tree, n):
+    """True while n is still part of the tree."""
+    while n.parent is not None:
+        if not any(k is n for k in n.parent.kids):
+            return False
+        n = n.parent
+    return n is tree.root
+
+
+class Grid(tk.Canvas):
+    """The table: wrapped cells, a colour per cell, fixed titles (a Treeview cannot wrap text)."""
+
+    @property
+    def hh(self):
+        """Height of everything above the rows: the titles plus, when shown, the filter row."""
+        return self.th + (self.fh if self.show_filters else 0)
+
+    def __init__(self, parent, app, vsb, hsb):
+        super().__init__(parent, bg=BG, highlightthickness=0, bd=0, takefocus=1)
+        self.app, self.vsb, self.hsb, S = app, vsb, hsb, app.S
+        self.font, self.pad = app.font, S(6)
+        self.lh = self.font.metrics("linespace")
+        self.th = self.fh = self.lh + S(10)                              # title row / filter row height
+        self.show_filters = bool(app.filt_var.get())
+        sample = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 "
+        self.cw = self.font.measure(sample) / len(sample) * 1.3          # safe width of one character
+        self.heads, self.rows, self.view, self.widths, self.sort, self.hl = [], [], [], [], None, {}
+        self.sel, self.cur, self.anchor, self.drag = set(), None, 0, None
+        self.tops, self.lines, self.x, self.y, self.editor = [0], {}, 0, 0, None
+        self.filters, self.fed, self.fed_col, self._fvar = {}, None, None, None   # column filters
+        for seq, fn in (("<Configure>", lambda e: (self._clamp(), self.draw())),
+                        ("<Button-1>", self._click), ("<B1-Motion>", self._move),
+                        ("<ButtonRelease-1>", self._release), ("<Double-1>", self._double),
+                        ("<Button-3>", self._right), ("<Motion>", self._hover),
+                        ("<MouseWheel>", lambda e: self._scroll_by(0, -1 if e.delta > 0 else 1)),
+                        ("<Shift-MouseWheel>", lambda e: self._scroll_by(-1 if e.delta > 0 else 1, 0)),
+                        ("<Button-4>", lambda e: self._scroll_by(0, -1)),
+                        ("<Button-5>", lambda e: self._scroll_by(0, 1)),
+                        ("<Up>", lambda e: self._key(-1)), ("<Down>", lambda e: self._key(1)),
+                        ("<Prior>", lambda e: self._key(-10)), ("<Next>", lambda e: self._key(10)),
+                        ("<Home>", lambda e: self._key(-10 ** 9)), ("<End>", lambda e: self._key(10 ** 9)),
+                        ("<Control-a>", self.select_all), ("<F2>", self._edit_cur), ("<Return>", self._edit_cur),
+                        ("<Delete>", lambda e: (self.app.clear_cells(), "break")[1]),
+                        ("<Control-z>", lambda e: (self.app.undo(), "break")[1])):
+            self.bind(seq, fn)
+
+    # ------------------------------------------------------- data and layout
+    def load(self, d, keep=False):
+        self.close_editor(False)
+        self.heads, self.rows, self.view = d.heads, d.rows, d.view[:SHOW_LIMIT]
+        self.widths, self.sort, self.hl = d.widths, d.sort, d.hl
+        self.filters = d.filters
+        self.sel &= set(self.view)
+        if not keep:
+            self.y = 0
+        self.layout()
+        self.draw()
+
+    def _wrap(self, text, avail):
+        """The lines of text inside avail pixels. The same lines are measured and drawn."""
+        key = (text, avail)
+        lines = self.lines.get(key)
+        if lines is None:
+            if len(text) * self.cw <= avail and "\n" not in text:
+                lines = [text]
+            else:
+                lines, m = [], self.font.measure
+                for para in text.split("\n"):
+                    line = ""
+                    for word in para.split(" "):
+                        if m(line + " " + word if line else word) <= avail:
+                            line = line + " " + word if line else word
+                            continue
+                        if line:
+                            lines.append(line)
+                        while m(word) > avail and len(word) > 1:       # a word wider than the column
+                            k = max(1, min(len(word) - 1, len(word) * avail // m(word)))
+                            lines.append(word[:k])
+                            word = word[k:]
+                        line = word
+                    lines.append(line)
+            if len(self.lines) > 300000:
+                self.lines.clear()
+            self.lines[key] = lines
+        return lines
+
+    def layout(self):
+        avails = [max(10, w - 2 * self.pad) for w in self.widths]
+        cw, tops, y = self.cw, [0], 0
+        for i in self.view:
+            n = 1
+            for c, t in enumerate(self.rows[i]):
+                if len(t) * cw > avails[c] or "\n" in t:
+                    n = max(n, len(self._wrap(t, avails[c])))
+            y += n * self.lh + self.pad
+            tops.append(y)
+        self.tops = tops
+        self._clamp()
+
+    def _clamp(self):
+        self.y = max(0, min(self.y, self.tops[-1] - (self.winfo_height() - self.hh)))
+        self.x = max(0, min(self.x, sum(self.widths) - self.winfo_width()))
+
+    def fit_all(self):
+        m = self.font.measure
+        for c, h in enumerate(self.heads):
+            w = max([m(h) + 20] + [m(self.rows[i][c][:120]) for i in self.view[:2000]]) + 2 * self.pad
+            self.widths[c] = min(w, self.app.S(600))
+        self.layout()
+        self.draw()
+
+    # ----------------------------------------------------------------- drawing
+    def draw(self):
+        self.delete("all")
+        W, H = self.winfo_width(), self.winfo_height()
+        if not self.heads or H < 5:
+            return
+        hh, th, y, x, pad, lh = self.hh, self.th, self.y, self.x, self.pad, self.lh
+        xs = [0]
+        for w in self.widths:
+            xs.append(xs[-1] + w)
+        k = max(0, bisect_right(self.tops, y) - 1)
+        while k < len(self.view) and self.tops[k] - y < H - hh:
+            r = self.view[k]
+            y0, y1 = hh + self.tops[k] - y, hh + self.tops[k + 1] - y
+            sel = r in self.sel
+            self.create_rectangle(0, y0, xs[-1] - x, y1, fill=SEL if sel else (STRIPE if k % 2 else BG), outline="")
+            for c, text in enumerate(self.rows[r]):
+                x0, x1 = xs[c] - x, xs[c + 1] - x
+                if x1 < 0 or x0 > W:
+                    continue
+                color = self.hl.get((r, c))
+                if color:
+                    self.create_rectangle(x0, y0, x1, y1, fill=color, outline="")
+                fg = "#111111" if color else ("#ffffff" if sel else FG)
+                for j, line in enumerate(self._wrap(text, max(10, x1 - x0 - 2 * pad)) if text else ()):
+                    self.create_text(x0 + pad, y0 + pad // 2 + j * lh, text=line, anchor="nw", fill=fg, font=self.font)
+                if self.cur == (r, c):
+                    self.create_rectangle(x0 + 1, y0 + 1, x1 - 1, y1 - 1, outline=ACCENT, width=2)
+            self.create_line(0, y1, xs[-1] - x, y1, fill=BORDER)
+            k += 1
+        for c in range(1, len(xs)):
+            self.create_line(xs[c] - x, hh, xs[c] - x, H, fill=BORDER)
+        self.create_rectangle(0, 0, W, hh, fill=PANEL, outline="")
+        for c, h in enumerate(self.heads):
+            x0, x1 = xs[c] - x, xs[c + 1] - x
+            if x1 < 0 or x0 > W:
+                continue
+            mark = (" \u25b2" if not self.sort[1] else " \u25bc") if self.sort and self.sort[0] == c else ""
+            self.create_text(x0 + pad, th // 2, anchor="w", fill=FG, font=self.font,
+                             text=self.app.elide_right(h + mark, x1 - x0 - 2 * pad))
+            if self.show_filters:
+                ft = self.filters.get(c, "")
+                on = bool(ft.strip())
+                self.create_rectangle(x0 + 2, th + 2, x1 - 2, hh - 2, fill=FILTER_ON if on else FIELD,
+                                      outline=ACCENT if on else BORDER)
+                self.create_text(x0 + pad, th + self.fh // 2, anchor="w", font=self.font,
+                                 fill=FG if on else MUTED,
+                                 text=self.app.elide_right(ft if on else "filter", x1 - x0 - 2 * pad - 4))
+            self.create_line(x1, 0, x1, hh, fill=BORDER)
+        if self.show_filters:
+            self.create_line(0, th, W, th, fill=BORDER)
+        self.create_line(0, hh, W, hh, fill=BORDER)
+        tot, tw = max(self.tops[-1], 1), max(xs[-1], 1)
+        self.vsb.set(y / tot, min(1.0, (y + H - hh) / tot))
+        self.hsb.set(x / tw, min(1.0, (x + W) / tw))
+        if self.fed is not None:
+            self._place_filter()
+
+    # --------------------------------------------------------------- scrolling
+    def yview(self, *a):
+        if a[0] == "moveto":
+            self.y = int(float(a[1]) * self.tops[-1])
+        else:
+            self.y += int(a[1]) * (self.winfo_height() - self.hh if a[2] == "pages" else self.lh * 3)
+        self._clamp()
+        self.draw()
+
+    def xview(self, *a):
+        if a[0] == "moveto":
+            self.x = int(float(a[1]) * sum(self.widths))
+        else:
+            self.x += int(a[1]) * (self.winfo_width() if a[2] == "pages" else 40)
+        self._clamp()
+        self.draw()
+
+    def _scroll_by(self, dx, dy):
+        self.x += dx * 60
+        self.y += dy * self.lh * 3
+        self._clamp()
+        self.draw()
+
+    # ------------------------------------------------------------------ mouse
+    def _col_at(self, px):
+        xx, acc = px + self.x, 0
+        for c, w in enumerate(self.widths):
+            acc += w
+            if xx < acc:
+                return c, acc - xx                     # the column and the distance to its right edge
+        return None, 0
+
+    def _cell_at(self, ev):
+        if ev.y < self.hh:
+            return None
+        k = bisect_right(self.tops, ev.y - self.hh + self.y) - 1
+        c, _ = self._col_at(ev.x)
+        return (k, c) if 0 <= k < len(self.view) and c is not None else None
+
+    def _edge(self, ev):
+        c, dist = self._col_at(ev.x)
+        return c if ev.y < self.hh and c is not None and dist <= 5 else None
+
+    def _hover(self, ev):
+        if self._edge(ev) is not None:
+            self.configure(cursor="sb_h_double_arrow")
+        else:
+            self.configure(cursor="xterm" if self.show_filters and self.th <= ev.y < self.hh else "")
+
+    def _click(self, ev):
+        self.focus_set()
+        edge = self._edge(ev)
+        if edge is not None:
+            self.drag = (edge, ev.x, self.widths[edge])
+            return
+        if ev.y < self.hh:
+            c, _ = self._col_at(ev.x)
+            if c is not None:
+                if ev.y < self.th:
+                    self.app._sort_by(c)
+                else:
+                    self.edit_filter(c)              # the filter row under the titles
+            return
+        hit = self._cell_at(ev)
+        if not hit:
+            return
+        k, c = hit
+        r = self.view[k]
+        if ev.state & 0x4:                             # Ctrl: add or remove one row
+            self.sel ^= {r}
+            self.anchor = k
+        elif ev.state & 0x1:                           # Shift: a range of rows
+            a, b = sorted((self.anchor, k))
+            self.sel = set(self.view[a:b + 1])
+        else:
+            self.sel, self.anchor = {r}, k
+        self.cur = (r, c)
+        self.draw()
+        self.app.on_select()
+
+    def _move(self, ev):
+        if self.drag:
+            c, x0, w0 = self.drag
+            self.widths[c] = max(self.app.S(40), w0 + ev.x - x0)
+            if len(self.view) <= 5000:
+                self.layout()
+            self.draw()
+
+    def _release(self, ev):
+        if self.drag:
+            self.drag = None
+            self.layout()
+            self.draw()
+            self.app._save_session()
+
+    def _double(self, ev):
+        edge = self._edge(ev)
+        if edge is not None:                           # double click on a title edge: fit that column
+            m = self.font.measure
+            w = max([m(self.heads[edge]) + 20] + [m(self.rows[i][edge][:120]) for i in self.view[:2000]])
+            self.widths[edge] = min(w + 2 * self.pad, self.app.S(600))
+            self.layout()
+            self.draw()
+        elif self._cell_at(ev):
+            k, c = self._cell_at(ev)
+            self.edit(self.view[k], c)
+
+    def _right(self, ev):
+        self.focus_set()
+        if ev.y < self.hh:
+            c, _ = self._col_at(ev.x)
+            if c is not None:
+                if ev.y < self.th:
+                    self.app.header_menu(ev, c)
+                else:
+                    self.app.filter_menu(ev, c)
+            return
+        hit = self._cell_at(ev)
+        if not hit:
+            return
+        k, c = hit
+        r = self.view[k]
+        if r not in self.sel:
+            self.sel, self.anchor = {r}, k
+        self.cur = (r, c)
+        self.draw()
+        self.app.on_select()
+        self.app.cell_menu(ev, r, c)
+
+    # --------------------------------------------------------------- keyboard
+    def _key(self, step):
+        if self.view:
+            k = max(0, min(len(self.view) - 1, self.anchor + step)) if self.sel else 0
+            r = self.view[k]
+            self.sel, self.anchor, self.cur = {r}, k, (r, self.cur[1] if self.cur else 0)
+            self._see(k)
+            self.draw()
+            self.app.on_select()
+        return "break"
+
+    def _see(self, k, c=None):
+        vis = self.winfo_height() - self.hh
+        if self.tops[k] < self.y:
+            self.y = self.tops[k]
+        elif self.tops[k + 1] > self.y + vis:
+            self.y = self.tops[k + 1] - vis
+        if c is not None:
+            x0, w = sum(self.widths[:c]), self.widths[c]
+            if x0 < self.x:
+                self.x = x0
+            elif x0 + w > self.x + self.winfo_width():
+                self.x = x0 + w - self.winfo_width()
+        self._clamp()
+
+    def _edit_cur(self, ev=None):
+        if self.cur:
+            self.edit(*self.cur)
+        return "break"
+
+    def edit(self, r, c):
+        """Edit one cell in place: Enter keeps it, Shift+Enter is a new line, Esc cancels."""
+        d, tb = self.app.doc, self.app.tbl
+        if d is None or tb is None:
+            return
+        if d.readonly:
+            return self.app.flash(READONLY)
+        if not tb.can_edit(r, c):
+            return self.app.flash("This cell is read-only")
+        if r not in self.view:
+            return
+        self.close_editor(False)
+        k = self.view.index(r)
+        self.sel, self.anchor, self.cur = {r}, k, (r, c)
+        self._see(k, c)
+        self.draw()
+        x0, w = sum(self.widths[:c]) - self.x, self.widths[c]
+        y0, h = self.hh + self.tops[k] - self.y, max(self.tops[k + 1] - self.tops[k], self.lh * 3 + self.pad)
+        t = self.editor = tk.Text(self, font=self.font, bg=FIELD, fg=FG, insertbackground=FG, wrap="word",
+                                  bd=0, highlightthickness=2, highlightcolor=ACCENT, highlightbackground=ACCENT,
+                                  padx=self.pad - 2, pady=self.pad // 2, selectbackground=SEL)
+        t.insert("1.0", tb.rows[r][c])
+        t.place(x=x0, y=y0, width=w, height=h)
+        t.focus_set()
+        t.tag_add("sel", "1.0", "end-1c")
+        self._edit_at = (r, c)
+        t.bind("<Return>", lambda e: (self.close_editor(True), "break")[1])
+        t.bind("<Shift-Return>", lambda e: (t.insert("insert", "\n"), "break")[1])
+        t.bind("<Escape>", lambda e: (self.close_editor(False), "break")[1])
+        t.bind("<FocusOut>", lambda e: self.close_editor(True))
+
+    def close_editor(self, save):
+        t = self.editor
+        if t is None:
+            return
+        self.editor = None
+        value = t.get("1.0", "end-1c")
+        r, c = self._edit_at
+        t.destroy()
+        self.focus_set()
+        if save and self.app.tbl is not None and r < len(self.app.tbl.rows) and value != self.app.tbl.rows[r][c]:
+            self.app.set_cell(r, c, value)
+
+    # ------------------------------------------------------- column filters
+    def _see_col(self, c):
+        x0, w = sum(self.widths[:c]), self.widths[c]
+        if x0 < self.x:
+            self.x = x0
+        elif x0 + w > self.x + self.winfo_width():
+            self.x = x0 + w - self.winfo_width()
+        self._clamp()
+        self.draw()
+
+    def _place_filter(self):
+        e, c = self.fed, self.fed_col
+        if e is None:
+            return
+        if c is None or c >= len(self.widths):           # the columns changed under the editor
+            return self.close_filter()
+        x0 = sum(self.widths[:c]) - self.x
+        e.place(x=x0 + 1, y=self.th + 1, width=self.widths[c] - 1, height=self.fh - 1)
+
+    def edit_filter(self, c):
+        """Type a filter for column c in the box under its title. The table narrows as you type."""
+        if not self.show_filters or c is None or not 0 <= c < len(self.heads):
+            return
+        self.close_filter()
+        self._see_col(c)
+        var = self._fvar = tk.StringVar(value=self.filters.get(c, ""))
+        e = self.fed = tk.Entry(self, textvariable=var, font=self.font, bg=FIELD, fg=FG,
+                                insertbackground=FG, bd=0, highlightthickness=2,
+                                highlightcolor=ACCENT, highlightbackground=ACCENT,
+                                selectbackground=SEL, selectforeground="#ffffff")
+        self.fed_col = c
+        self._place_filter()
+        e.focus_set()
+        e.icursor("end")
+        var.trace_add("write", lambda *a: self.app.set_filter(c, var.get()))
+        n = len(self.heads)
+        e.bind("<Return>", lambda ev: (self.close_filter(True), "break")[1])
+        e.bind("<Down>", lambda ev: (self.close_filter(True), "break")[1])
+        e.bind("<Escape>", lambda ev: (var.set(""), self.close_filter(True), "break")[2])
+        e.bind("<Tab>", lambda ev: (self.edit_filter((c + 1) % n), "break")[1])
+        for seq in ("<Shift-Tab>", "<ISO_Left_Tab>"):
+            try:
+                e.bind(seq, lambda ev: (self.edit_filter((c - 1) % n), "break")[1])
+            except tk.TclError:
+                pass
+        e.bind("<FocusOut>", lambda ev: self.close_filter())
+
+    def close_filter(self, refocus=False):
+        """Remove the filter box. What was typed stays applied (it is already in the table)."""
+        e = self.fed
+        if e is None:
+            return
+        self.fed = self.fed_col = None
+        e.destroy()
+        if refocus:
+            self.focus_set()
+        self.draw()
+
+    def select_all(self, ev=None):
+        self.sel = set(self.view)
+        self.draw()
+        self.app.on_select()
+        return "break"
+
+
+
+ABOUT_PURPOSE = ("Opens Adobe XFDF files (form data and comments) as tables, like a spreadsheet. Edit a "
+                 "cell, save, and import the file into the PDF again: everything you did not touch is "
+                 "written back exactly as it was, and the result is checked before the file is replaced.")
+ABOUT_VIEWS = ("Fields = the form values.     Annotations = comments and markup, one column per attribute "
+               "(page counts from 0, as in the file).     Info = linked PDF and IDs.     "
+               "XML = the file as it will be saved.")
+ABOUT_SEARCH = ("space = AND     a|b = OR     !a = NOT     \"two words\"     regex:...     Column:text     "
+                "The drop-down limits the search to one column. The box under each title filters that column.")
+READONLY = "This file cannot be rewritten exactly, so it is read-only. File > Save As makes a copy."
+VIEWS = (("fields", "Fields"), ("annots", "Annotations"), ("info", "Info"), ("xml", "XML"))
+
+NEW_XFDF = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<xfdf xmlns="http://ns.adobe.com/xfdf/" xml:space="preserve">\n'
+            '  <fields>\n  </fields>\n</xfdf>\n')
+
+
+class AboutDialog(tk.Toplevel):
+    def __init__(self, app):
+        super().__init__(app.root)
+        S = app.S
+        self.withdraw()
+        self.title("About")
+        self.configure(bg=BG)
+        self.resizable(False, False)
+        self.transient(app.root)
+        body = ttk.Frame(self, padding=(S(16), S(14), S(16), S(6)))
+        body.pack(fill="both", expand=True)
+        self._font = tkfont.Font(font="TkDefaultFont")
+        self._font.configure(size=13, weight="bold")
+        ttk.Label(body, text=APP, font=self._font).pack(anchor="w")
+        ttk.Label(body, text="Version %s" % VERSION, foreground=MUTED).pack(anchor="w")
+        ttk.Label(body, text="Coded by J.").pack(anchor="w", pady=(S(6), S(10)))
+        for head, text in (("PURPOSE", ABOUT_PURPOSE), ("VIEWS", ABOUT_VIEWS), ("SEARCH", ABOUT_SEARCH),
+                           ("DATA FOLDER", "Session, saved searches, backups and history are stored in:\n" + DATA_DIR)):
+            ttk.Label(body, text=head, foreground=MUTED).pack(anchor="w")
+            ttk.Label(body, text=text, wraplength=S(480), justify="left").pack(anchor="w", pady=(0, S(10)))
+        bar = ttk.Frame(self, padding=(S(16), S(6), S(16), S(14)))
+        bar.pack(fill="x")
+        ttk.Button(bar, text="OK", command=self.destroy).pack(side="right")
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.update_idletasks()
+        r = app.root
+        self.geometry("+%d+%d" % (r.winfo_rootx() + (r.winfo_width() - self.winfo_width()) // 2,
+                                  r.winfo_rooty() + (r.winfo_height() - self.winfo_height()) // 3))
+        dark_titlebar(self)
+        self.deiconify()
+
+
+class ViewBar(tk.Frame):
+    """Fields | Annotations | Info | XML switch under the tabs."""
+
+    def __init__(self, parent, app):
+        super().__init__(parent, bg=BG)
+        S = app.S
+        self.app, self.labels = app, {}
+        for key, label in VIEWS:
+            lb = tk.Label(self, text=label, bg=BG, fg=MUTED, font=app.font, padx=S(12), pady=S(3), cursor="hand2")
+            lb.pack(side="left", padx=(0, S(2)))
+            lb.bind("<Button-1>", lambda e, k=key: app.set_view(k))
+            lb.bind("<Enter>", lambda e, k=key: self._paint(k, True))
+            lb.bind("<Leave>", lambda e, k=key: self._paint(k, False))
+            self.labels[key] = lb
+        self.active = None
+
+    def _paint(self, key, hover):
+        on = key == self.active
+        self.labels[key].configure(bg=SEL if on else (HOVER if hover else BG), fg="#ffffff" if on else (FG if hover else MUTED))
+
+    def refresh(self, doc):
+        self.active = doc.vw if doc else None
+        for key, label in VIEWS:
+            n = len(doc.tables[key].rows) if doc and key in doc.tables and key != "info" else None
+            self.labels[key].configure(text=label + (" (%d)" % n if n else ""))
+            self._paint(key, False)
+
+
+class SourceView(ttk.Frame):
+    """The XML exactly as it would be saved (read-only; very long lines are shortened here)."""
+    CLIP = 1500
+
+    def __init__(self, parent, app):
+        super().__init__(parent)
+        self.mono = tkfont.nametofont("TkFixedFont").copy()
+        self.mono.configure(size=9)
+        self.text = tk.Text(self, wrap="none", bg=BG, fg=FG, insertbackground=FG, bd=0, highlightthickness=0,
+                            font=self.mono, padx=app.S(8), pady=app.S(4), selectbackground=SEL,
+                            inactiveselectbackground=SEL, state="disabled", undo=False)
+        vsb = ttk.Scrollbar(self, orient="vertical", command=self.text.yview)
+        hsb = ttk.Scrollbar(self, orient="horizontal", command=self.text.xview)
+        self.text.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        self.text.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        hsb.grid(row=1, column=0, sticky="ew")
+        self.rowconfigure(0, weight=1)
+        self.columnconfigure(0, weight=1)
+        self.text.tag_configure("tag", foreground=ACCENT)
+        self.text.tag_configure("attr", foreground=FOLDER_FG)
+        self.text.tag_configure("note", foreground=MUTED)
+
+    def show(self, xml):
+        t = self.text
+        lines = xml.splitlines()
+        shown = []
+        for ln in lines:
+            if len(ln) > self.CLIP:
+                ln = ln[:self.CLIP] + "  \u2026 [%d more characters]" % (len(ln) - self.CLIP)
+            shown.append(ln)
+        t.configure(state="normal")
+        t.delete("1.0", "end")
+        t.insert("1.0", "\n".join(shown))
+        for n, ln in enumerate(shown[:20000], 1):
+            for m in re.finditer(r"</?[\w:.\-]+|/?>", ln):
+                t.tag_add("tag", "%d.%d" % (n, m.start()), "%d.%d" % (n, m.end()))
+            for m in re.finditer(r"\s([\w:.\-]+)=", ln):
+                t.tag_add("attr", "%d.%d" % (n, m.start(1)), "%d.%d" % (n, m.end(1)))
+            if "more characters]" in ln:
+                k = ln.rindex("\u2026")
+                t.tag_add("note", "%d.%d" % (n, k), "%d.end" % n)
+        t.configure(state="disabled")
+
+
+class Table:
+    """One spreadsheet-like view of the file: rows[i] belongs to nodes[i] in the XML tree."""
+
+    def __init__(self, kind):
+        self.kind = kind
+        self.keys, self.heads, self.rows, self.blobs, self.nodes = [], [], [], [], []
+        self.edit_cols, self.edit_rows = [], None
+        self.view, self.widths, self.sort, self.hl = [], [], None, {}
+        self.filters, self.query, self.col, self.wmap = {}, "", 0, {}
+
+    def can_edit(self, r, c):
+        return (0 <= c < len(self.edit_cols) and self.edit_cols[c]
+                and (self.edit_rows is None or self.edit_rows[r]))
+
+    def fill(self, keys, heads, rows, nodes, edit_cols, edit_rows=None):
+        old = self.keys
+        self.wmap.update({k: w for k, w in zip(old, self.widths) if w})
+        ck = old[self.col - 1] if self.col and self.col <= len(old) else None
+        fk = {old[c]: x for c, x in self.filters.items() if c < len(old)}
+        sk = (old[self.sort[0]], self.sort[1]) if self.sort and self.sort[0] < len(old) else None
+        self.keys, self.heads, self.rows, self.nodes = list(keys), list(heads), rows, nodes
+        self.blobs = ["\t".join(r).lower() for r in rows]
+        self.edit_cols, self.edit_rows = edit_cols, edit_rows
+        self.widths = [self.wmap.get(k) for k in keys]
+        self.col = keys.index(ck) + 1 if ck in keys else 0
+        self.filters = {keys.index(k): x for k, x in fk.items() if k in keys}
+        self.sort = (keys.index(sk[0]), sk[1]) if sk and sk[0] in keys else None
+
+
+def fill_fields(d):
+    t, rows, nodes = d.tables["fields"], [], []
+
+    def walk(parent, prefix):
+        for n in parent.elems("field"):
+            full, subs = prefix + n.get("name"), n.elems("field")
+            vals, rich = n.elems("value"), n.first("value-richtext")
+            if vals or rich is not None or not subs:
+                notes = (["rich text"] if rich is not None else []) + \
+                        (["%d values, one per line" % len(vals)] if len(vals) > 1 else []) + \
+                        (["has sub-fields"] if subs else [])
+                rows.append([full, show_nl("\n".join(field_texts(n))), "; ".join(notes)])
+                nodes.append(n)
+            if subs:
+                walk(n, full + ".")
+    sec = d.tree.root.first("fields")
+    if sec is not None:
+        walk(sec, "")
+    t.fill(("name", "value", "notes"), ("Field name", "Value", "Notes"), rows, nodes, [True, True, False])
+
+
+def fill_annots(d):
+    t, sec = d.tables["annots"], d.tree.root.first("annots")
+    nodes = sec.elems() if sec is not None else []
+    extra = []
+    for n in nodes:
+        for a in n.attrs:
+            if a[0] not in PREF and a[0] not in extra:
+                extra.append(a[0])
+    keys = ["@type"] + list(PREF) + extra + ["@parts"]
+    keys[keys.index("contents")] = "@contents"
+    heads = [("(parts)" if k == "@parts" else k.lstrip("@")) for k in keys]
+    rows = []
+    for n in nodes:
+        row = []
+        for k in keys:
+            if k == "@type":
+                row.append(n.local)
+            elif k == "@contents":
+                row.append(show_nl(annot_contents(n)))
+            elif k == "@parts":
+                row.append(", ".join(e.local for e in n.elems()))
+            else:
+                row.append(n.get(k))
+        rows.append(row)
+    t.fill(keys, heads, rows, nodes, [k not in ("@type", "@parts") for k in keys])
+
+
+def fill_info(d):
+    t, root = d.tables["info"], d.tree.root
+    f, ids, ann = root.first("f"), root.first("ids"), root.first("annots")
+    types = {}
+    for a in (ann.elems() if ann is not None else []):
+        types[a.local] = types.get(a.local, 0) + 1
+    others = [k.local for k in root.elems() if k.local not in SECTIONS]
+    items = [
+        ("f.href", "Linked PDF (f href)", f.get("href") if f is not None else "", True),
+        ("ids.original", "ID original (ids original)", ids.get("original") if ids is not None else "", True),
+        ("ids.modified", "ID modified (ids modified)", ids.get("modified") if ids is not None else "", True),
+        ("ns", "Namespace (xmlns)", root.get("xmlns"), False),
+        ("enc", "Encoding", d.enc + (" with BOM" if d.bom else ""), False),
+        ("size", "File size", "%d bytes" % d.size, False),
+        ("nf", "Form fields", str(len(d.tables["fields"].rows)), False),
+        ("na", "Annotations", "%d%s" % (sum(types.values()), "   (%s)" % ", ".join(
+            "%s %d" % kv for kv in sorted(types.items())) if types else ""), False),
+        ("other", "Other elements", ", ".join(others) or "none", False)]
+    t.fill(("prop", "value"), ("Property", "Value"), [[a[1], a[2]] for a in items], [a[0] for a in items],
+           [False, True], [a[3] for a in items])
+
+
+class Doc:
+    def __init__(self, path):
+        self.path, self.name, self.dirty = path, os.path.basename(path), False
+        self.mtime, self.tree, self.undo, self.size = 0, None, [], 0
+        self.enc, self.bom, self.readonly, self.vw = "utf-8", b"", False, "fields"
+        self.tables = {k: Table(k) for k in ("fields", "annots", "info")}
+
+    def load(self):
+        self.mtime = os.path.getmtime(self.path)
+        with open(self.path, "rb") as f:
+            raw = f.read()
+        err = check_xml(raw)
+        if err:
+            raise XMLError("This is not well-formed XML:\n%s" % err)
+        try:
+            text, self.enc, self.bom = decode_file(raw)
+        except (LookupError, UnicodeDecodeError) as ex:
+            raise XMLError("Cannot decode the file: %s" % ex)
+        tree = parse_xml(text)
+        if tree.root.local != "xfdf":
+            raise XMLError("This is not an XFDF file (the root element is <%s>)." % tree.root.tag)
+        self.tree, self.size, self.dirty, self.undo = tree, len(raw), False, []
+        self.readonly = tree.dump() != text             # safety net: never rewrite what we cannot reproduce
+
+
+class App:
+    def __init__(self, root, dnd, paths):
+        self.root, self.dnd = root, dnd
+        self.scale = max(1.0, root.winfo_fpixels("1i") / 96.0)
+        self.font = tkfont.nametofont("TkDefaultFont")
+        self.font.configure(size=9)
+        self.docs, self.doc, self._job, self._msg, self._ctx, self._base = [], None, None, None, None, ""
+        self._setting, self._backed = False, set()
+        self.session = self._read_json(SESSION_FILE, {})
+        self.glass_var = tk.IntVar(value=int(self.session.get("glass", 0)))
+        self.top_var = tk.BooleanVar(value=bool(self.session.get("on_top", False)))
+        self.filt_var = tk.BooleanVar(value=bool(self.session.get("filters_shown", True)))
+        root.title("%s v%s" % (APP, VERSION))
+        self._style()
+        self._build()
+        root.geometry(self.session.get("geometry", "1150x680"))
+        dark_titlebar(root)
+        self._set_glass()
+        self._set_top()
+        self.open_paths(paths or self.session.get("files", []), None if paths else self.session.get("active", 0))
+        root.protocol("WM_DELETE_WINDOW", self.quit)
+        root.after(2000, self._watch)
+
+    def S(self, n):
+        return int(round(n * self.scale))
+
+    @property
+    def tbl(self):
+        d = self.doc
+        return d.tables.get(d.vw) if d else None
+
+    def _style(self):
+        r, S = self.root, self.S
+        r.configure(bg=BG)
+        st = ttk.Style(r)
+        st.theme_use("clam")
+        st.configure(".", background=BG, foreground=FG, fieldbackground=FIELD, bordercolor=BORDER,
+                     lightcolor=BG, darkcolor=BG, troughcolor=BG, focuscolor=BG, font=self.font)
+        st.configure("TFrame", background=BG)
+        st.configure("TLabel", background=BG, foreground=FG)
+        st.configure("TButton", background=PANEL, foreground=FG, bordercolor=BORDER,
+                     lightcolor=PANEL, darkcolor=PANEL, focuscolor=PANEL, padding=(S(8), S(2)))
+        st.map("TButton", background=[("pressed", ACCENT), ("active", HOVER)],
+               lightcolor=[("pressed", ACCENT), ("active", HOVER)],
+               darkcolor=[("pressed", ACCENT), ("active", HOVER)])
+        self.icon_font = tkfont.Font(family="Segoe UI Symbol" if IS_WIN else self.font.actual("family"), size=10)
+        st.configure("Icon.TButton", padding=(S(2), 0), font=self.icon_font)
+        st.configure("On.Icon.TButton", background=SEL)
+        st.configure("TEntry", fieldbackground=FIELD, foreground=FG, insertcolor=FG,
+                     bordercolor=BORDER, lightcolor=FIELD, darkcolor=FIELD, padding=S(3))
+        st.map("TEntry", bordercolor=[("focus", ACCENT)], lightcolor=[("focus", ACCENT)],
+               darkcolor=[("focus", ACCENT)])
+        for orient in ("Vertical", "Horizontal"):
+            st.configure(orient + ".TScrollbar", background=PANEL, troughcolor=BG, bordercolor=BG,
+                         arrowcolor=MUTED, lightcolor=PANEL, darkcolor=PANEL, gripcount=0, arrowsize=S(12))
+            st.map(orient + ".TScrollbar", background=[("active", HOVER), ("pressed", ACCENT)])
+        st.configure("TCombobox", fieldbackground=FIELD, background=PANEL, foreground=FG,
+                     arrowcolor=FG, bordercolor=BORDER, lightcolor=FIELD, darkcolor=FIELD)
+        st.map("TCombobox", fieldbackground=[("readonly", FIELD)], foreground=[("readonly", FG)],
+               selectbackground=[("readonly", FIELD)], selectforeground=[("readonly", FG)])
+        for k, v in (("background", PANEL), ("foreground", FG), ("selectBackground", SEL)):
+            r.option_add("*TCombobox*Listbox." + k, v)
+
+    # ------------------------------------------------------------------ ui
+    def _mk_menu(self, master=None):
+        return tk.Menu(master or self.root, tearoff=0, bg=PANEL, fg=FG, activebackground=SEL,
+                       activeforeground="#ffffff", disabledforeground=MUTED, bd=0,
+                       relief="flat", selectcolor=FG)
+
+    def elide_right(self, text, avail):
+        f = self.font
+        if f.measure(text) <= avail:
+            return text
+        ell = "\u2026"
+        lo, hi = 0, len(text)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if f.measure(text[:mid] + ell) <= avail:
+                lo = mid
+            else:
+                hi = mid - 1
+        return text[:lo] + ell
+
+    def _build(self):
+        r, S = self.root, self.S
+        self.menubar = tk.Frame(r, bg=BG)
+        self.menubar.pack(fill="x")
+        top = ttk.Frame(r)
+        top.pack(fill="x", padx=S(6), pady=(S(5), S(3)))
+        ttk.Button(top, text="O", style="Icon.TButton", width=2, command=self.open_dialog).pack(
+            side="left", padx=(0, S(4)))
+        self.fbtn = ttk.Button(top, text="F", style="Icon.TButton", width=2, command=self._f_menu)
+        self.fbtn.pack(side="left", padx=(0, S(4)))
+        self.btn_glass = ttk.Button(top, text="T", style="Icon.TButton", width=2,
+                                    command=lambda: self._glass_pop.tk_popup(
+                                        self.btn_glass.winfo_rootx(),
+                                        self.btn_glass.winfo_rooty() + self.btn_glass.winfo_height()))
+        self.btn_glass.pack(side="right", fill="y", padx=(S(4), 0))
+        self._glass_pop = self._glass_items(self._mk_menu())
+        self.col_var = tk.StringVar(value="All columns")
+        self.combo = ttk.Combobox(top, textvariable=self.col_var, state="readonly", width=20)
+        self.combo.pack(side="right", padx=(S(4), 0))
+        self.combo.bind("<<ComboboxSelected>>", lambda e: self._typed())
+        self.q = tk.StringVar()
+        self.entry = ttk.Entry(top, textvariable=self.q)
+        self.entry.pack(side="left", fill="x", expand=True)
+        self.q.trace_add("write", lambda *a: self._typed())
+
+        self.tabbar = TabBar(r, self)
+        self.tabbar.pack(fill="x", padx=S(6))
+        self.viewbar = ViewBar(r, self)
+        self.viewbar.pack(fill="x", padx=S(6), pady=(S(3), S(2)))
+        body = ttk.Frame(r)
+        body.pack(fill="both", expand=True, padx=S(6), pady=(0, S(3)))
+        self.tablebox = ttk.Frame(body)
+        vsb = ttk.Scrollbar(self.tablebox, orient="vertical")
+        hsb = ttk.Scrollbar(self.tablebox, orient="horizontal")
+        self.grid = Grid(self.tablebox, self, vsb, hsb)
+        vsb.configure(command=self.grid.yview)
+        hsb.configure(command=self.grid.xview)
+        self.grid.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        hsb.grid(row=1, column=0, sticky="ew")
+        self.tablebox.rowconfigure(0, weight=1)
+        self.tablebox.columnconfigure(0, weight=1)
+        self.srcbox = SourceView(body, self)
+        self.tablebox.pack(fill="both", expand=True)
+
+        self.lbl = ttk.Label(r, text="", foreground=MUTED, anchor="w", justify="left")
+        self.lbl.pack(fill="x", padx=S(8), pady=(0, S(4)))
+        self.lbl.bind("<Configure>", lambda e: self.lbl.configure(wraplength=max(e.width - S(4), S(50))))
+        self.tab_menu = self._fill_tab_menu(self._mk_menu())
+        self.grid.bind("<Control-c>", lambda e: (self.copy_rows(), "break")[1])
+        self.grid.bind("<Control-C>", lambda e: (self.copy_rows(True), "break")[1])
+        self.grid.bind("<Control-v>", lambda e: (self.paste(), "break")[1])
+        self.grid.bind("<Insert>", lambda e: (self.insert_row(), "break")[1])
+        keys = [("<Control-o>", self.open_dialog), ("<Control-n>", self.new_file), ("<Control-t>", self.new_tab),
+                ("<Control-w>", lambda: self.close_doc(self.doc)), ("<Control-f>", self._find),
+                ("<F5>", self.reload), ("<Control-s>", self.save), ("<Control-S>", self.export),
+                ("<Control-Tab>", lambda: self.next_tab(1)), ("<Control-Shift-Tab>", lambda: self.next_tab(-1))]
+        for i, (key, _) in enumerate(VIEWS, 1):
+            keys.append(("<Control-Key-%d>" % i, lambda k=key: self.set_view(k)))
+        for seq, fn in keys:
+            r.bind(seq, lambda e, fn=fn: (fn(), "break")[1])
+        self.entry.bind("<Escape>", lambda e: self.q.set(""))
+        self._menus()
+        if self.dnd:
+            self._register_drop(r)
+
+    def _menus(self):
+        def top_menu(label):
+            lb = tk.Label(self.menubar, text=label, bg=BG, fg=FG, font=self.font,
+                          padx=self.S(9), pady=self.S(3))
+            lb.pack(side="left")
+            menu = self._mk_menu(lb)
+            state = {"open": False}
+
+            def paint(kind):
+                lb.configure(bg={"normal": BG, "hover": HOVER, "open": SEL}[kind])
+
+            def closed(_ev=None):
+                if state["open"]:
+                    state["open"] = False
+                    try:
+                        inside = lb.winfo_containing(*lb.winfo_pointerxy()) is lb
+                    except (KeyError, tk.TclError):
+                        inside = False
+                    paint("hover" if inside else "normal")
+
+            def popup(_ev=None):
+                state["open"] = True
+                paint("open")
+                lb.update_idletasks()
+                try:
+                    menu.tk_popup(lb.winfo_rootx(), lb.winfo_rooty() + lb.winfo_height())
+                finally:
+                    menu.grab_release()
+                if IS_WIN:
+                    closed()
+
+            lb.bind("<Enter>", lambda e: None if state["open"] else paint("hover"))
+            lb.bind("<Leave>", lambda e: None if state["open"] else paint("normal"))
+            lb.bind("<Button-1>", popup)
+            menu.bind("<Unmap>", closed)
+            return menu
+
+        m = top_menu("File")
+        m.add_command(label="Open XFDF\u2026", accelerator="Ctrl+O", command=self.open_dialog)
+        m.add_command(label="New XFDF\u2026", accelerator="Ctrl+N", command=self.new_file)
+        m.add_command(label="Reload", accelerator="F5", command=self.reload)
+        m.add_command(label="Save", accelerator="Ctrl+S", command=self.save)
+        m.add_command(label="Save As\u2026", command=lambda: self.save(True))
+        m.add_separator()
+        m.add_command(label="Show Rows in Excel (CSV)", command=self.view_in_excel)
+        m.add_command(label="Export Shown Rows (CSV)\u2026", accelerator="Ctrl+Shift+S", command=self.export)
+        m.add_command(label="Import Changes from CSV\u2026", command=self.import_csv)
+        m.add_separator()
+        m.add_command(label="Open History File", command=self.open_history)
+        m.add_command(label="Open Data Folder", command=lambda: (os.makedirs(DATA_DIR, exist_ok=True),
+                                                                 self.open_target(DATA_DIR)))
+        m.add_separator()
+        m.add_command(label="Exit", command=self.quit)
+
+        m = top_menu("Edit")
+        m.add_command(label="Undo", accelerator="Ctrl+Z", command=self.undo)
+        m.add_command(label="Edit Cell", accelerator="F2", command=lambda: self.grid._edit_cur())
+        m.add_command(label="Clear Cell(s)", accelerator="Del", command=self.clear_cells)
+        m.add_command(label="Paste", accelerator="Ctrl+V", command=self.paste)
+        m.add_separator()
+        m.add_command(label="Insert Field / Note", accelerator="Ins", command=self.insert_row)
+        m.add_command(label="Delete Row(s)", command=self.delete_rows)
+        m.add_separator()
+        m.add_command(label="Copy Row(s)", accelerator="Ctrl+C", command=self.copy_rows)
+        m.add_command(label="Copy Row(s) with Titles", accelerator="Ctrl+Shift+C", command=lambda: self.copy_rows(True))
+        m.add_command(label="Copy Cell", command=self.copy_cell)
+        m.add_command(label="Copy Column (shown rows)", command=self.copy_column)
+        m.add_separator()
+        m.add_command(label="Select All Rows", accelerator="Ctrl+A", command=self.grid.select_all)
+
+        m = top_menu("Search")
+        m.add_command(label="Find", accelerator="Ctrl+F", command=self._find)
+        m.add_command(label="Clear Search", accelerator="Esc", command=lambda: self.q.set(""))
+        m.add_command(label="Clear Column Filters", command=self.clear_filters)
+        m.add_separator()
+        sub = self._mk_menu(m)
+        sub.configure(postcommand=lambda: self._fill_saved(sub))
+        m.add_cascade(label="Saved Searches", menu=sub)
+
+        m = top_menu("View")
+        for i, (key, label) in enumerate(VIEWS, 1):
+            m.add_command(label=label, accelerator="Ctrl+%d" % i, command=lambda k=key: self.set_view(k))
+        m.add_separator()
+        m.add_checkbutton(label="Always on Top", variable=self.top_var, command=self._set_top)
+        m.add_cascade(label="Transparency", menu=self._glass_items(self._mk_menu(m)))
+        m.add_command(label="Fit All Columns", command=self.grid.fit_all)
+        m.add_checkbutton(label="Column Filters", variable=self.filt_var, command=self._set_filters_shown)
+        self._fill_tab_menu(top_menu("Tab"))
+        top_menu("Help").add_command(label="About", command=lambda: AboutDialog(self))
+
+    def _fill_tab_menu(self, m):
+        m.add_command(label="New Tab", accelerator="Ctrl+T", command=self.new_tab)
+        m.add_command(label="Close Tab", accelerator="Ctrl+W", command=lambda: self.close_doc(self.doc))
+        m.add_command(label="Close Others", command=self.close_others)
+        m.add_command(label="Close All", command=self.close_all)
+        m.add_separator()
+        m.add_command(label="Reload Tab", accelerator="F5", command=self.reload)
+        m.add_command(label="Copy File Path", command=self.copy_path)
+        m.add_command(label="Open in Default Viewer", command=self.open_in_default)
+        m.add_command(label="Open Containing Folder", command=lambda: self.doc and self.reveal(self.doc.path))
+        m.add_separator()
+        m.add_command(label="Next Tab", accelerator="Ctrl+Tab", command=lambda: self.next_tab(1))
+        m.add_command(label="Previous Tab", accelerator="Ctrl+Shift+Tab", command=lambda: self.next_tab(-1))
+        return m
+
+    def _glass_items(self, menu):
+        for pct in [0] + list(range(90, 0, -10)):
+            menu.add_radiobutton(label="%d%%" % pct if pct else "Off (solid)", value=pct,
+                                 variable=self.glass_var, command=self._set_glass)
+        return menu
+
+    def _set_glass(self):
+        pct = self.glass_var.get()
+        self.root.attributes("-alpha", 1.0 - pct / 100.0)
+        self.btn_glass.configure(style="On.Icon.TButton" if pct else "Icon.TButton")
+        self._save_session()
+
+    def _set_top(self):
+        try:
+            self.root.attributes("-topmost", bool(self.top_var.get()))
+        except tk.TclError:
+            pass
+        self._save_session()
+
+    def _register_drop(self, w):
+        try:
+            w.drop_target_register(self.dnd)
+            w.dnd_bind("<<Drop>>", lambda e: self.open_paths(self.root.tk.splitlist(e.data)))
+        except Exception:
+            pass
+        for c in w.winfo_children():
+            self._register_drop(c)
+
+    def _find(self):
+        self.entry.focus_set()
+        self.entry.select_range(0, "end")
+
+    # ----------------------------------------------------------------- files
+    def open_dialog(self):
+        self.open_paths(filedialog.askopenfilenames(title="Open XFDF", filetypes=[
+            ("XFDF", "*.xfdf *.xml"), ("All files", "*.*")]))
+
+    def new_tab(self):
+        self.open_dialog()
+
+    def new_file(self):
+        path = filedialog.asksaveasfilename(parent=self.root, defaultextension=".xfdf", title="New XFDF",
+                                            initialfile="new.xfdf", filetypes=[("XFDF", "*.xfdf")])
+        if path:
+            try:
+                with open(path, "w", encoding="utf-8", newline="") as f:
+                    f.write(NEW_XFDF)
+            except OSError as ex:
+                return messagebox.showerror(APP, "Cannot create the file:\n%s" % ex, parent=self.root)
+            self.open_paths([path])
+
+    def open_paths(self, paths, active=None):
+        last = None
+        for p in paths:
+            p = os.path.normpath(p)
+            if not os.path.isfile(p):
+                continue
+            known = next((d for d in self.docs if os.path.normcase(d.path) == os.path.normcase(p)), None)
+            if known:
+                last = known
+                continue
+            d = Doc(p)
+            try:
+                d.load()
+            except Exception as ex:
+                messagebox.showerror(APP, "Cannot open %s\n\n%s" % (p, ex), parent=self.root)
+                continue
+            for kind, t in d.tables.items():
+                t.wmap = dict(self.session.get("widths", {}).get(p, {}).get(kind, {}))
+            self.rebuild(d)
+            d.vw = next((k for k in ("fields", "annots") if d.tables[k].rows), "info")
+            self.docs.append(d)
+            last = d
+            self.log("Open", p, "%d fields, %d annotations" % (len(d.tables["fields"].rows), len(d.tables["annots"].rows)))
+            if d.readonly:
+                messagebox.showwarning(APP, "%s\n\n%s" % (d.name, READONLY), parent=self.root)
+        if active is not None and 0 <= active < len(self.docs):
+            last = self.docs[active]
+        if last:
+            self.switch_to(last)
+        elif not self.docs:
+            self.switch_to(None)
+
+    def switch_to(self, doc):
+        prev, self.doc = self.doc, doc
+        self.tabbar.redraw()
+        g = self.grid
+        if doc is not prev:
+            g.close_filter()
+            g.close_editor(False)
+        if not doc:
+            g.heads, g.rows, g.view, g.widths, g.tops, g.sel, g.cur = [], [], [], [], [0], set(), None
+            g.filters = {}
+            g.draw()
+            self.combo.configure(values=["All columns"])
+            self.col_var.set("All columns")
+            self.viewbar.refresh(None)
+            self._swap(False)
+            self.lbl.configure(text="Open an XFDF file: Ctrl+O, the O button, or drop it here")
+            return
+        if doc is not prev:
+            g.sel, g.cur = set(), None
+        self._show_view(keep=doc is prev)
+        self._save_session()
+
+    def close_doc(self, doc):
+        if doc not in self.docs or not self._confirm_close(doc):
+            return
+        i = self.docs.index(doc)
+        self.docs.remove(doc)
+        self.switch_to(self.docs[min(i, len(self.docs) - 1)] if self.docs else None)
+
+    def close_others(self):
+        if self.doc and all(self._confirm_close(d) for d in [x for x in self.docs if x is not self.doc]):
+            self.docs[:] = [self.doc]
+            self.switch_to(self.doc)
+
+    def close_all(self):
+        if all(self._confirm_close(d) for d in list(self.docs)):
+            self.docs.clear()
+            self.switch_to(None)
+
+    def next_tab(self, step):
+        if self.docs:
+            i = self.docs.index(self.doc) if self.doc in self.docs else -1
+            self.switch_to(self.docs[(i + step) % len(self.docs)])
+
+    def show_tab_menu(self, doc, ev):
+        self.switch_to(doc)
+        self.tab_menu.tk_popup(ev.x_root, ev.y_root)
+
+    def reload(self):
+        d = self.doc
+        if not d or (d.dirty and not messagebox.askyesno(APP, "Discard your changes to %s and reload it?" % d.name, parent=self.root)):
+            return
+        try:
+            d.load()
+        except Exception as ex:
+            return self.flash("Cannot reload: %s" % ex)
+        self.rebuild(d)
+        self.switch_to(d)
+        self.flash("Reloaded %s" % d.name)
+
+    def _watch(self):
+        d = self.doc
+        try:
+            if d and not d.dirty and os.path.getmtime(d.path) != d.mtime:
+                time.sleep(0.3)                                  # let the writer finish
+                d.load()
+                self.rebuild(d)
+                self.switch_to(d)
+                self.flash("%s changed on disk and was reloaded" % d.name)
+        except Exception:
+            pass
+        self.root.after(2000, self._watch)
+
+    # ------------------------------------------------------------------ views
+    def rebuild(self, d):
+        """Derive the three tables from the XML tree."""
+        fill_fields(d)
+        fill_annots(d)
+        fill_info(d)
+        m, S = self.font.measure, self.S
+        for t in d.tables.values():
+            for c, w in enumerate(t.widths):
+                if not w:
+                    t.widths[c] = min(max([m(t.heads[c]) + S(28)] + [m(r[c][:60]) + S(14) for r in t.rows[:300]]),
+                                      S(300 if t.heads[c] in ("Value", "contents", "Notes") else 380))
+
+    def _swap(self, source):
+        if source:
+            self.tablebox.pack_forget()
+            self.srcbox.pack(fill="both", expand=True)
+        else:
+            self.srcbox.pack_forget()
+            self.tablebox.pack(fill="both", expand=True)
+
+    def set_view(self, kind):
+        d = self.doc
+        if not d or kind == d.vw:
+            return
+        self.grid.close_filter()
+        self.grid.close_editor(False)
+        d.vw = kind
+        self.grid.sel, self.grid.cur = set(), None
+        self._show_view()
+
+    def _show_view(self, keep=False):
+        d = self.doc
+        self.viewbar.refresh(d)
+        if d.vw == "xml":
+            self._swap(True)
+            self.srcbox.show(d.tree.dump())
+            self.lbl.configure(text="%s: the XML as it will be saved (read-only view)     %s" % (d.name, d.path))
+            return
+        self._swap(False)
+        t = d.tables[d.vw]
+        self.combo.configure(values=["All columns"] + t.heads)
+        self.col_var.set(t.heads[t.col - 1] if t.col else "All columns")
+        self._setting = True
+        self.q.set(t.query)
+        self._setting = False
+        self.apply(keep)
+
+    # ------------------------------------------------------- search, sort, draw
+    def _typed(self):
+        t = self.tbl
+        if self._setting or not t:
+            return
+        t.query = self.q.get()
+        t.col = self.combo.current() if self.combo.current() > 0 else 0
+        if self._job:
+            self.root.after_cancel(self._job)
+        self._job = self.root.after(120, self.apply)
+
+    def apply(self, keep=False):
+        self._job = None
+        d, t = self.doc, self.tbl
+        if not d or not t:
+            return
+        ok = compile_query(t.query, t.heads, t.col - 1 if t.col else None)
+        fl = t.filters if self.grid.show_filters else {}
+        cols = [compile_query(x, t.heads, c, True) for c, x in fl.items() if x.strip() and c < len(t.heads)]
+        t.view = [i for i, (row, blob) in enumerate(zip(t.rows, t.blobs))
+                  if ok(row, blob) and all(f(row, blob) for f in cols)]
+        if t.sort:
+            col, rev = t.sort
+            t.view.sort(key=lambda i: self._key(t.rows[i][col]), reverse=rev)
+        self.grid.load(t, keep)
+        more = "  (first %d shown, narrow the search)" % SHOW_LIMIT if len(t.view) > SHOW_LIMIT else ""
+        nf = " (%d column filter%s)" % (len(cols), "" if len(cols) == 1 else "s") if cols else ""
+        ro = "   [read-only]" if d.readonly else ""
+        self._base = "%d of %d rows%s%s%s     %s" % (len(t.view), len(t.rows), nf, more, ro, d.path)
+        self.on_select()
+
+    def on_select(self):
+        n = len(self.grid.sel)
+        if self._msg is None:
+            self.lbl.configure(text=self._base + ("     |     %d selected" % n if n > 1 else ""))
+
+    @staticmethod
+    def _key(v):
+        try:
+            return (0, float(v.replace(",", "")), "")
+        except ValueError:
+            return (1, 0.0, v.lower())
+
+    def _sort_by(self, col, rev=None):
+        t = self.tbl
+        if rev is None:
+            rev = bool(t.sort and t.sort[0] == col and not t.sort[1])
+        t.sort = (col, rev)
+        self.apply()
+
+    def flash(self, text, ms=5000):
+        self.lbl.configure(text=text)
+        if self._msg:
+            self.root.after_cancel(self._msg)
+        self._msg = self.root.after(ms, self._unflash)
+
+    def _unflash(self):
+        self._msg = None
+        if self.doc:
+            self.on_select()
+
+    # ----------------------------------------------------------- column filters
+    def set_filter(self, c, text):
+        """Called on every keystroke in a filter box."""
+        t = self.tbl
+        if not t:
+            return
+        if text.strip():
+            t.filters[c] = text
+        else:
+            t.filters.pop(c, None)
+        if self._job:
+            self.root.after_cancel(self._job)
+        self._job = self.root.after(120, self.apply)
+
+    def clear_filter(self, c):
+        t = self.tbl
+        if t and c in t.filters:
+            self.grid.close_filter()
+            del t.filters[c]
+            self.apply()
+
+    def clear_filters(self):
+        t = self.tbl
+        if t and t.filters:
+            self.grid.close_filter()
+            t.filters.clear()
+            self.apply()
+
+    def filter_column(self, c):
+        if not self.filt_var.get():
+            self.filt_var.set(True)
+            self._set_filters_shown()
+        self.grid.edit_filter(c)
+
+    def filter_menu(self, ev, c):
+        if self._ctx:
+            self._ctx.destroy()
+        m = self._ctx = self._mk_menu()
+        t = self.tbl
+        m.add_command(label="Edit Filter", command=lambda: self.grid.edit_filter(c))
+        m.add_command(label="Clear This Filter", command=lambda: self.clear_filter(c),
+                      state="normal" if t and c in t.filters else "disabled")
+        m.add_command(label="Clear All Column Filters", command=self.clear_filters,
+                      state="normal" if t and t.filters else "disabled")
+        m.add_separator()
+        m.add_command(label="Hide Filter Row", command=lambda: (self.filt_var.set(False), self._set_filters_shown()))
+        m.tk_popup(ev.x_root, ev.y_root)
+
+    def _set_filters_shown(self):
+        """View > Column Filters: the row and the filtering switch on and off together."""
+        g = self.grid
+        g.close_filter()
+        g.show_filters = bool(self.filt_var.get())
+        g.layout()
+        g.draw()
+        self.apply()
+        self._save_session()
+
+    # ---------------------------------------------------- copy, paths, menus
+    def _clip(self, text):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+
+    @staticmethod
+    def _tsv(rows):
+        buf = io.StringIO()
+        csv.writer(buf, delimiter="\t", lineterminator="\n").writerows(rows)
+        return buf.getvalue()
+
+    def _selected(self):
+        t = self.tbl
+        return [t.rows[r] for r in t.view if r in self.grid.sel] if t else []
+
+    def copy_rows(self, titles=False):
+        rows, t = self._selected(), self.tbl
+        if not rows:
+            return
+        if titles:
+            rows = [t.heads] + rows
+        self._clip(self._tsv(rows))
+        self.flash("Copied %d row(s)" % len(rows))
+
+    def copy_cell(self):
+        t = self.tbl
+        if t and self.grid.cur:
+            r, c = self.grid.cur
+            self._clip(t.rows[r][c])
+
+    def copy_column(self):
+        t = self.tbl
+        if t and self.grid.cur:
+            c = self.grid.cur[1]
+            self._clip(self._tsv([[t.rows[i][c]] for i in t.view]))
+
+    def copy_path(self):
+        if self.doc:
+            self._clip(self.doc.path)
+
+    def open_target(self, target):
+        try:
+            if IS_WIN:
+                os.startfile(target)
+            else:
+                subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", target])
+            return True
+        except Exception as ex:
+            self.flash("Cannot open: %s" % ex)
+            return False
+
+    def open_in_default(self):
+        """Open the file with the program the system has set for it."""
+        d = self.doc
+        if not d:
+            return
+        if d.dirty:
+            ans = messagebox.askyesnocancel(
+                APP, "%s has unsaved changes.\n\nSave first, so the other program shows them?" % d.name,
+                parent=self.root)
+            if ans is None or (ans and not self.save()):
+                return
+        if self.open_target(d.path):
+            self.flash("Opened %s in its default program" % d.name)
+
+    def reveal(self, path):
+        if IS_WIN:
+            subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+        else:
+            self.open_target(os.path.dirname(path))
+
+    def cell_menu(self, ev, r, c):
+        if self._ctx:
+            self._ctx.destroy()
+        m = self._ctx = self._mk_menu()
+        t = self.tbl
+        can = "normal" if t.can_edit(r, c) and not self.doc.readonly else "disabled"
+        m.add_command(label="Copy Cell", command=self.copy_cell)
+        m.add_command(label="Copy Row(s)", accelerator="Ctrl+C", command=self.copy_rows)
+        m.add_command(label="Copy Row(s) with Titles", accelerator="Ctrl+Shift+C", command=lambda: self.copy_rows(True))
+        m.add_command(label="Copy Column (shown rows)", command=self.copy_column)
+        m.add_separator()
+        m.add_command(label="Edit Cell", accelerator="F2", command=lambda: self.grid.edit(r, c), state=can)
+        m.add_command(label="Clear Cell(s)", accelerator="Del", command=self.clear_cells, state=can)
+        m.add_command(label="Paste", accelerator="Ctrl+V", command=self.paste, state=can)
+        if t.kind != "info":
+            m.add_separator()
+            m.add_command(label="Insert Field" if t.kind == "fields" else "Insert Note", accelerator="Ins",
+                          command=self.insert_row)
+            m.add_command(label="Delete Row(s)", command=self.delete_rows)
+        m.tk_popup(ev.x_root, ev.y_root)
+
+    def header_menu(self, ev, c):
+        if self._ctx:
+            self._ctx.destroy()
+        m = self._ctx = self._mk_menu()
+        t = self.tbl
+        m.add_command(label="Sort A \u2192 Z", command=lambda: self._sort_by(c, False))
+        m.add_command(label="Sort Z \u2192 A", command=lambda: self._sort_by(c, True))
+        m.add_separator()
+        m.add_command(label="Filter This Column", command=lambda: self.filter_column(c))
+        m.add_command(label="Clear This Filter", command=lambda: self.clear_filter(c),
+                      state="normal" if t and c in t.filters else "disabled")
+        m.tk_popup(ev.x_root, ev.y_root)
+
+    # ----------------------------------------------------- editing and saving
+    def _commit(self, keep=True):
+        d = self.doc
+        d.dirty = True
+        self.rebuild(d)
+        self.tabbar.redraw()
+        self._show_view(keep)
+
+    def _push_undo(self, snap):
+        u = self.doc.undo
+        u.append(snap)
+        while len(u) > 60 or (len(u) > 1 and sum(map(len, u)) > 120000000):
+            u.pop(0)
+
+    def _edit_cells(self, edits):
+        """edits = [(row, column, text)] in the current table, as one undo step. -> cells changed."""
+        d, t = self.doc, self.tbl
+        if not d or not t or not edits:
+            return 0
+        if d.readonly:
+            self.flash(READONLY)
+            return 0
+        snap = d.tree.dump()
+        done, errs, rich = 0, [], []
+
+        def run(items, allow):
+            nonlocal done
+            for r, c, v in items:
+                v = v.replace("\r\n", "\n").replace("\r", "\n")
+                if v == t.rows[r][c]:
+                    continue
+                try:
+                    edit_cell(d, t, r, c, v, allow)
+                    done += 1
+                except RichError:
+                    rich.append((r, c, v))
+                except EditError as ex:
+                    errs.append("%s / %s: %s" % (t.rows[r][0], t.heads[c], ex))
+        run(edits, False)
+        if rich:
+            items, rich[:] = list(rich), []
+            if messagebox.askyesno(APP, "%d cell(s) contain rich-text formatting (bold, colours ...).\n\n"
+                                        "Changing their text replaces that formatting with plain text.\n\nContinue?"
+                                        % len(items), parent=self.root):
+                run(items, True)
+        if done:
+            self._push_undo(snap)
+            self._commit()
+        if errs:
+            more = "\n... and %d more" % (len(errs) - 8) if len(errs) > 8 else ""
+            messagebox.showerror(APP, "Not changed:\n\n" + "\n\n".join(errs[:8]) + more, parent=self.root)
+        return done
+
+    def set_cell(self, r, c, value):
+        self._edit_cells([(r, c, value)])
+
+    def paste(self):
+        t, g = self.tbl, self.grid
+        if not t or not g.cur or self.doc.vw == "xml":
+            return
+        try:
+            text = self.root.clipboard_get()
+        except tk.TclError:
+            return
+        rows = list(csv.reader(io.StringIO(text), delimiter="\t"))
+        r0, c0 = g.cur
+        if not rows or r0 not in t.view:
+            return
+        edits = []
+        if len(rows) == 1 and len(rows[0]) == 1 and len(g.sel) > 1:        # one value into every selected row
+            edits = [(r, c0, rows[0][0]) for r in g.sel if t.can_edit(r, c0)]
+        else:
+            k0 = t.view.index(r0)
+            for i, row in enumerate(rows):
+                if k0 + i >= len(t.view):
+                    break
+                r = t.view[k0 + i]
+                edits += [(r, c0 + j, v) for j, v in enumerate(row) if c0 + j < len(t.heads) and t.can_edit(r, c0 + j)]
+        n = self._edit_cells(edits)
+        self.flash("Pasted into %d cell(s)" % n)
+
+    def clear_cells(self):
+        t, g = self.tbl, self.grid
+        if not t or not g.cur:
+            return
+        c = g.cur[1]
+        self._edit_cells([(r, c, "") for r in (g.sel or {g.cur[0]}) if t.can_edit(r, c)])
+
+    def _forget_search(self, t):
+        """New rows are blank, so a search or filter would hide them."""
+        if t.query or t.filters:
+            self._setting = True
+            self.q.set("")
+            self._setting = False
+            t.query = ""
+            self.grid.close_filter()
+            t.filters.clear()
+
+    def insert_row(self):
+        d = self.doc
+        if not d or d.vw not in ("fields", "annots"):
+            return self.flash("Switch to Fields or Annotations to insert a row")
+        if d.readonly:
+            return self.flash(READONLY)
+        t, g = d.tables[d.vw], self.grid
+        cur = t.nodes[g.cur[0]] if g.cur and g.cur[0] < len(t.nodes) else None
+        snap = d.tree.dump()
+        try:
+            if d.vw == "fields":
+                prefix = ""
+                if cur is not None:
+                    full, leaf = t.rows[g.cur[0]][0], cur.get("name")
+                    prefix = full[:len(full) - len(leaf)]
+                name = simpledialog.askstring(APP, "Full name of the new field\n(a dot separates parent and child):",
+                                              initialvalue=prefix, parent=self.root)
+                if not name or not name.strip():
+                    return
+                node = add_field(d.tree, {row[0] for row in t.rows}, name.strip(), cur)
+                col = 1
+            else:
+                page = cur.get("page") if cur is not None and cur.get("page") else "0"
+                node = add_note(d.tree, cur, page, os.environ.get("USERNAME") or os.environ.get("USER") or "")
+                col = t.keys.index("@contents")
+        except EditError as ex:
+            return messagebox.showerror(APP, str(ex), parent=self.root)
+        self._push_undo(snap)
+        self._forget_search(t)
+        self._commit(False)
+        t = d.tables[d.vw]
+        r = next(i for i, n in enumerate(t.nodes) if n is node)
+        g.sel, g.cur = {r}, (r, col)
+        if r in t.view:
+            g._see(t.view.index(r), col)
+            g.draw()
+            g.edit(r, col)
+
+    def delete_rows(self):
+        d, t, g = self.doc, self.tbl, self.grid
+        if not d or not t or t.kind == "info" or not g.sel:
+            return
+        if d.readonly:
+            return self.flash(READONLY)
+        nodes = [t.nodes[r] for r in sorted(g.sel)]
+        if t.kind == "annots":                                  # replies hang on their comment
+            sec = d.tree.root.first("annots")
+            names = {n.get("name") for n in nodes if n.get("name")}
+            replies, grew = [], True
+            while grew:
+                grew = False
+                for a in sec.elems():
+                    if a not in nodes and a not in replies and a.get("inreplyto") in names:
+                        replies.append(a)
+                        names.add(a.get("name"))
+                        grew = True
+            if replies:
+                ans = messagebox.askyesnocancel(APP, "%d repl%s to the selected comment(s) would be left without "
+                                                "a parent.\n\nDelete them too?" % (len(replies), "y" if len(replies) == 1 else "ies"),
+                                                parent=self.root)
+                if ans is None:
+                    return
+                if ans:
+                    nodes += replies
+        elif len(nodes) > 1 and not messagebox.askyesno(APP, "Delete %d fields? Ctrl+Z undoes it." % len(nodes), parent=self.root):
+            return
+        snap = d.tree.dump()
+        for n in nodes:
+            if attached(d.tree, n):
+                remove_node(n)
+        self._push_undo(snap)
+        g.sel, g.cur = set(), None
+        self._commit(True)
+        self.flash("Deleted %d row(s). Ctrl+Z undoes it." % len(nodes))
+
+    def undo(self):
+        d = self.doc
+        if not d or not d.undo:
+            return self.flash("Nothing to undo")
+        self.grid.close_editor(False)
+        d.tree = parse_xml(d.undo.pop())
+        self.grid.sel, self.grid.cur = set(), None
+        self._commit(True)
+
+    def _backup(self, path):
+        """The first save of a file in this session keeps a copy of it."""
+        key = os.path.normcase(path)
+        if key not in self._backed and os.path.exists(path):
+            folder = os.path.join(DATA_DIR, "backups")
+            os.makedirs(folder, exist_ok=True)
+            shutil.copy2(path, os.path.join(folder, time.strftime("%Y%m%d_%H%M%S_") + os.path.basename(path)))
+            self._backed.add(key)
+
+    def save(self, as_new=False):
+        """Write the XML back. The new file is checked before it replaces the old one. True = saved."""
+        d = self.doc
+        if not d:
+            return False
+        self.grid.close_editor(True)
+        path = d.path
+        if d.readonly and not as_new:
+            self.flash(READONLY)
+            return False
+        if as_new:
+            path = filedialog.asksaveasfilename(parent=self.root, defaultextension=".xfdf", title="Save as",
+                                                initialfile=d.name, filetypes=[("XFDF", "*.xfdf"), ("XML", "*.xml")])
+            if not path:
+                return False
+            path = os.path.normpath(path)
+        elif os.path.exists(path) and os.path.getmtime(path) != d.mtime and not messagebox.askyesno(
+                APP, "%s was changed on disk after you opened it.\n\nOverwrite it with your version?" % d.name,
+                parent=self.root):
+            return False
+        data = d.bom + d.tree.dump().encode(d.enc, "xmlcharrefreplace")
+        err = check_xml(data)
+        if err:
+            messagebox.showerror(APP, "Not saved: the result would not be valid XML, so the file was left "
+                                      "untouched.\n\n%s" % err, parent=self.root)
+            return False
+        tmp = path + ".tmp"
+        try:
+            self._backup(path)
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, path)
+        except OSError as ex:
+            messagebox.showerror(APP, "Not saved:\n%s\n\n(If the file is open in another program, close it there first.)" % ex,
+                                 parent=self.root)
+            return False
+        d.path, d.name, d.mtime, d.dirty, d.size = path, os.path.basename(path), os.path.getmtime(path), False, len(data)
+        d.readonly = False
+        self.tabbar.redraw()
+        self.rebuild(d)
+        self._show_view(True)
+        self.log("Save", path, "%d bytes" % len(data))
+        self.flash("Saved %s" % d.name)
+        return True
+
+    def _confirm_close(self, doc):
+        if not doc.dirty:
+            return True
+        self.switch_to(doc)
+        ans = messagebox.askyesnocancel(APP, "Save changes to %s?" % doc.name, parent=self.root)
+        return False if ans is None else (self.save() if ans else True)
+
+    # --------------------------------------------------------- csv, excel
+    def _write_csv(self, path):
+        t = self.tbl
+        with open(path, "w", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f)
+            w.writerow(t.heads)
+            w.writerows(t.rows[i] for i in t.view)
+        return len(t.view)
+
+    def export(self):
+        d, t = self.doc, self.tbl
+        if not d or not t:
+            return self.flash("Switch to a table view first (Fields, Annotations or Info)")
+        path = filedialog.asksaveasfilename(parent=self.root, defaultextension=".csv", title="Export shown rows",
+                                            initialfile="%s_%s.csv" % (os.path.splitext(d.name)[0], d.vw),
+                                            filetypes=[("CSV", "*.csv")])
+        if path:
+            n = self._write_csv(path)
+            self.log("Export", path, "%d row(s) from %s" % (n, d.name))
+            self.flash("Exported %d row(s)" % n)
+
+    def view_in_excel(self):
+        d, t = self.doc, self.tbl
+        if not d or not t:
+            return self.flash("Switch to a table view first (Fields, Annotations or Info)")
+        folder = os.path.join(DATA_DIR, "export")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "%s_%s.csv" % (os.path.splitext(d.name)[0], d.vw))
+        try:
+            n = self._write_csv(path)
+        except OSError as ex:
+            return messagebox.showerror(APP, "Cannot write %s\n\n%s\n\n(Is the CSV still open in Excel?)" % (path, ex),
+                                        parent=self.root)
+        if self.open_target(path):
+            self.flash("Opened %d row(s) in the program for .csv files (a copy: changes there do not reach the XFDF; "
+                       "use File > Import Changes from CSV)" % n)
+
+    def import_csv(self):
+        d, t = self.doc, self.tbl
+        if not d or not t or t.kind == "info":
+            return self.flash("Switch to Fields or Annotations first")
+        path = filedialog.askopenfilename(parent=self.root, title="Import changes from CSV",
+                                          filetypes=[("CSV", "*.csv *.txt"), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            with open(path, "rb") as f:
+                raw = f.read()
+            try:
+                text = raw.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                text = raw.decode("cp1252", "replace")
+            try:
+                dialect = csv.Sniffer().sniff(text[:4096], delimiters=",;\t")
+            except csv.Error:
+                dialect = csv.excel
+            rows = [r for r in csv.reader(io.StringIO(text, newline=""), dialect) if any(x.strip() for x in r)]
+        except OSError as ex:
+            return messagebox.showerror(APP, "Cannot read the file:\n%s" % ex, parent=self.root)
+        if len(rows) < 2:
+            return self.flash("The CSV has no data rows")
+        low = [h.strip().lower() for h in t.heads]
+        names = ("field name", "name") if t.kind == "fields" else ("name",)
+        kcol = next((i for i, h in enumerate(rows[0]) if h.strip().lower() in names), None)
+        if kcol is None:
+            return messagebox.showerror(APP, "The first row of the CSV needs a column called '%s'; it identifies the rows."
+                                        % names[0].title(), parent=self.root)
+        kidx = low.index(names[0]) if names[0] in low else 0
+        index = {}
+        for i, row in enumerate(t.rows):
+            index.setdefault(row[kidx], i)
+        cmap = {j: low.index(h.strip().lower()) for j, h in enumerate(rows[0])
+                if j != kcol and h.strip().lower() in low and t.edit_cols[low.index(h.strip().lower())]}
+        edits, missing = [], 0
+        for row in rows[1:]:
+            r = index.get(row[kcol] if kcol < len(row) else "")
+            if r is None:
+                missing += 1
+                continue
+            edits += [(r, c, row[j]) for j, c in cmap.items() if j < len(row)]
+        if not cmap:
+            return messagebox.showerror(APP, "No column of the CSV matches an editable column of this table.", parent=self.root)
+        done = self._edit_cells(edits)
+        self.log("Import CSV", path, "%d cell(s) changed" % done)
+        self.flash("Imported %s: %d cell(s) changed%s" % (os.path.basename(path), done,
+                                                          ", %d row(s) not found in the table" % missing if missing else ""))
+
+    # ---------------------------------------------------------- saved searches
+    def _fill_saved(self, menu):
+        menu.delete(0, "end")
+        items = self._read_json(SEARCHES_FILE, [])
+        for it in items:
+            menu.add_command(label=it.get("label", "?"), accelerator=it.get("query", ""),
+                             command=lambda q=it.get("query", ""): self.q.set(q))
+        if items:
+            menu.add_separator()
+        menu.add_command(label="Save Current Search\u2026", command=self.save_search)
+        menu.add_command(label="Edit Saved Searches (file)", command=self.edit_searches)
+
+    def _f_menu(self):
+        if getattr(self, "_fpop", None):
+            self._fpop.destroy()
+        m = self._fpop = self._mk_menu()
+        self._fill_saved(m)
+        m.tk_popup(self.fbtn.winfo_rootx(), self.fbtn.winfo_rooty() + self.fbtn.winfo_height())
+
+    def save_search(self):
+        query = self.q.get().strip()
+        if not query:
+            return self.flash("Type a search first")
+        name = simpledialog.askstring(APP, "Name for this search:", initialvalue=query, parent=self.root)
+        if name:
+            items = self._read_json(SEARCHES_FILE, [])
+            items.append({"label": name.strip(), "query": query})
+            self._write_json(SEARCHES_FILE, items)
+            self.flash("Saved search: %s" % name.strip())
+
+    def edit_searches(self):
+        if not os.path.exists(SEARCHES_FILE):
+            self._write_json(SEARCHES_FILE, [{"label": "Example", "query": "Column:text"}])
+        self.open_target(SEARCHES_FILE)
+
+    # -------------------------------------------------------- history, session
+    def open_history(self):
+        if not os.path.exists(HISTORY_FILE):
+            self.log("History started", "")
+        self.open_target(HISTORY_FILE)
+
+    def log(self, action, path, note=""):
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            new = not os.path.exists(HISTORY_FILE)
+            with open(HISTORY_FILE, "a", newline="", encoding="utf-8-sig" if new else "utf-8") as f:
+                w = csv.writer(f)
+                if new:
+                    w.writerow(("Time", "Action", "File", "Note"))
+                w.writerow((time.strftime("%Y-%m-%d %H:%M:%S"), action, path, note))
+        except OSError:
+            pass
+
+    @staticmethod
+    def _read_json(path, default):
+        try:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return default
+
+    @staticmethod
+    def _write_json(path, data):
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=1, ensure_ascii=False)
+        except OSError:
+            pass
+
+    def _save_session(self):
+        if not hasattr(self, "grid"):
+            return
+        widths = self.session.get("widths", {})
+        for d in self.docs:
+            for t in d.tables.values():
+                t.wmap.update({k: w for k, w in zip(t.keys, t.widths) if w})
+            widths[d.path] = {k: t.wmap for k, t in d.tables.items()}
+        self.session = {"files": [d.path for d in self.docs], "widths": widths,
+                        "active": self.docs.index(self.doc) if self.doc in self.docs else 0,
+                        "geometry": self.root.winfo_geometry().split("+")[0] if self.root.winfo_ismapped() else
+                        self.session.get("geometry", "1150x680"),
+                        "on_top": bool(self.top_var.get()), "glass": int(self.glass_var.get()),
+                        "filters_shown": bool(self.filt_var.get())}
+        self._write_json(SESSION_FILE, self.session)
+
+    def quit(self):
+        if all(self._confirm_close(d) for d in list(self.docs)):
+            self._save_session()
+            self.root.destroy()
+
+
+def main():
+    enable_dark_menus()
+    root, dnd = make_root()
+    App(root, dnd, [a for a in sys.argv[1:] if os.path.isfile(a)])
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
