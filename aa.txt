@@ -1,0 +1,1404 @@
+var actions = [
+
+{ name: "repContentsSel", group: "contents", run: function () {
+    var list = (selectedAnnots || []).slice(0); // copy the selection before any dialog opens
+    if (!list.length) return app.alert("No annotations selected.");
+    var find = app.response(list.length + ' annotation(s) selected.\nFind (^ = prefix, $ = suffix, s$ = "s" at end, \\s = space, blank = overwrite all):');
+    if (find === null) return;
+    var repl = app.response("Replace with / text to add (\\s = space):");
+    if (repl === null) return;
+    find = find.replace(/\\s/g, " ");
+    repl = repl.replace(/\\s/g, " ");
+    if (find === "" && repl === "") return;
+    // ^ first = start, $ last = end; the rest is plain text (a space also matches a non-breaking space or a line break)
+    var m = find.match(/^(\^?)([\s\S]*?)(\$?)$/);
+    var re = new RegExp(m[1] + m[2].replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/ /g, "[\\s\\u00A0]") + m[3], "g");
+    var count = 0, log = [];
+    for (var i = 0; i < list.length; i++) {
+        try {
+            var p = list[i], old = String(p.contents || "");
+            var txt = find === "" ? repl : old.replace(re, function () { return repl; });
+            if (txt === old) {
+                log.push((i + 1) + ". " + p.type + ": unchanged [" + old.replace(/\r/g, "\\r") + "]");
+                continue;
+            }
+            p.contents = txt;
+            count++;
+        } catch (e) {
+            log.push((i + 1) + ". error: " + e.message);
+        }
+    }
+    app.alert(count + " of " + list.length + " annotation(s) updated.\n" + log.join("\n"), 3);
+}},
+
+
+{ name: "repContentsAll", group: "contents", run: function () {
+    var doc = this.getAnnots ? this : event.target;
+    doc.syncAnnotScan(); // load the annotations on every page
+    var list = (doc.getAnnots() || []).filter(function (a) { return a.type !== "Popup"; });
+    if (!list.length) return app.alert("No annotations in this document.");
+    var find = app.response(list.length + ' annotation(s) in document.\nFind (^ = prefix, $ = suffix, s$ = "s" at end, \\s = space, blank = overwrite all):');
+    if (find === null) return;
+    var repl = app.response("Replace with / text to add (\\s = space):");
+    if (repl === null) return;
+    find = find.replace(/\\s/g, " ");
+    repl = repl.replace(/\\s/g, " ");
+    if (find === "" && repl === "") return;
+    // ^ first = start, $ last = end; the rest is plain text (a space also matches a non-breaking space or a line break)
+    var m = find.match(/^(\^?)([\s\S]*?)(\$?)$/);
+    var re = new RegExp(m[1] + m[2].replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/ /g, "[\\s\\u00A0]") + m[3], "g");
+    var changes = [], count = 0;
+    list.forEach(function (p) {
+        var old = String(p.contents || "");
+        var txt = find === "" ? repl : old.replace(re, function () { return repl; });
+        if (txt !== old) changes.push([p, txt]);
+    });
+    if (!changes.length) return app.alert("No annotations match.");
+    if (app.alert("Change " + changes.length + " of " + list.length + " annotation(s)?", 2, 2) !== 4) return; // 4 = Yes
+    changes.forEach(function (c) {
+        try { c[0].contents = c[1]; count++; } catch (e) {}
+    });
+    app.alert(count + " of " + changes.length + " annotation(s) updated.", 3);
+}},
+
+
+
+{ name: "insCover", group: "cover", run: function () {
+    var f = this.path.replace(/\.pdf$/i, "") + "_DESIGN_1.pdf";
+    try { this.insertPages({ nPage: -1, cPath: f }); }
+    catch (e) { app.alert("Cannot insert:\n" + f); }
+}},
+
+{ name: "repCover", group: "cover", run: function () {
+    var f = this.path.replace(/\.pdf$/i, "") + "_DESIGN_1.pdf", d, n;
+    try {
+        d = app.openDoc({ cPath: f, bHidden: true });
+        n = d.numPages;
+        d.closeDoc(true);
+        this.replacePages({ nPage: 0, cPath: f, nStart: 0, nEnd: n - 1 });
+    } catch (e) { app.alert("Cannot replace:\n" + f); }
+}},
+
+
+{ name: "insCoverWbm", group: "cover", run: function () {
+    var f = this.path.replace(/\.pdf$/i, "") + "_DESIGN_1.pdf", r = this.bookmarkRoot;
+    try { this.insertPages({ nPage: -1, cPath: f }); }
+    catch (e) { app.alert("Cannot insert:\n" + f); return; }
+    r.createChild("Cover", "this.pageNum = 0", 0);
+    r.createChild("Revision Table", "this.pageNum = 1", 1);
+}},
+
+
+{ name: "cropPages", group: "crop", run: function () {
+    // ---- file: switch by moving the comment (either path style works) ----
+    //var FILE = "/c/Users/U355691/Downloads/jo/diff/_o1.pdf";
+    var FILE = "C:\\jo\\diff\\_o1.pdf";
+    var PATH = FILE.replace(/\\/g, "/").replace(/^(\w):/, "/$1");     // C:\a\b -> /C/a/b
+    var PTS = { mm: 72 / 25.4, cm: 72 / 2.54, "in": 72, pt: 1 };      // unit -> points
+    // ---- ask ----
+    var input = app.response({
+        cTitle: "Crop Pages",
+        cDefault: "1,t,2mm;",
+        cQuestion: "page,side,value;...   side: t b l r   (+ crops in, - expands)\n" +
+                   "units: mm cm in pt (default mm)   page: 3 | 2-5 | all\n" +
+                   "Ex: 1,t,50mm;2,b,-30mm;3-5,l,10"
+    });
+    if (!input || !/\S/.test(input)) return;
+    // ---- open (hidden) ----
+    var doc;
+    try { doc = app.openDoc({ cPath: PATH, bHidden: true }); } catch (e) {}
+    if (!doc) return app.alert("Can't open:\n" + FILE, 1);
+    try {
+        var numPages = doc.numPages, margins = {}, jobs = [], errors = [], grown = 0;
+        // ---- parse "page,side,value;..." into margins[pageIndex] = {t,b,l,r} in points ----
+        // groups: 2-3 page range, 4 side, 5 number, 6 unit
+        var ENTRY = /^\s*(all|\*|(\d+)(?:-(\d+))?)\s*,\s*([tblr])[a-z]*\s*,\s*([+-]?(?:\d+\.?\d*|\.\d+))\s*(mm|cm|in|pt)?\s*$/i;
+        input.split(/[;\r\n]+/).forEach(function (entry) {
+            if (!/\S/.test(entry)) return;
+            var m = ENTRY.exec(entry);
+            var first = m && (m[2] ? +m[2] : 1);
+            var last  = m && (m[3] ? +m[3] : m[2] ? first : numPages);
+            if (!m || first < 1 || last > numPages || first > last) { errors.push('"' + entry + '"'); return; }
+            var side = m[4].toLowerCase();
+            var pts  = parseFloat(m[5]) * PTS[(m[6] || "mm").toLowerCase()];
+            for (var p = first - 1; p < last; p++) {
+                margins[p] = margins[p] || { t: 0, b: 0, l: 0, r: 0 };
+                margins[p][side] += pts;                                // same page+side adds up
+            }
+        });
+        // ---- wanted crop box per page: [left, top, right, bottom] ----
+        for (var key in margins) {
+            var n = +key, mg = margins[key];
+            var crop = doc.getPageBox("Crop", n);
+            var want = [crop[0] + mg.l, crop[1] - mg.t, crop[2] - mg.r, crop[3] + mg.b];   // + = crop in
+            if (want[2] - want[0] < 1 || want[1] - want[3] < 1) errors.push("page " + (n + 1) + " (nothing left)");
+            else jobs.push({ n: n, crop: crop, media: doc.getPageBox("Media", n), want: want });
+        }
+        if (errors.length) return app.alert("Nothing cropped or saved. Bad entries:\n" + errors.join("\n"), 1);
+        // ---- apply ----
+        jobs.forEach(function (job) {
+            var n = job.n, crop = job.crop, media = job.media, want = job.want;
+            var setBox = function (name, rect) { doc.setPageBoxes({ cBox: name, nStart: n, nEnd: n, rBox: rect }); };
+            var bigger = [Math.min(media[0], want[0]), Math.max(media[1], want[1]),
+                          Math.max(media[2], want[2]), Math.min(media[3], want[3])];
+            if (bigger.join() != media.join()) {        // negative crop: Media box must stay outside Crop box
+                setBox("Crop", crop);                   // pin crop so it can't follow the media box
+                setBox("Media", bigger);                // grow media
+                var now = doc.getPageBox("Crop", n);    // origin can shift, so measure it
+                var dx = now[0] - crop[0], dy = now[3] - crop[3];
+                want = [want[0] + dx, want[1] + dy, want[2] + dx, want[3] + dy];
+                grown++;
+            }
+            setBox("Crop", want);
+        });
+        // ---- save as + report ----
+        doc.saveAs({ cPath: PATH });
+        app.alert("Cropped " + jobs.length + " page(s)" + (grown ? ", Media box enlarged on " + grown : "") +
+                  ".\nSaved: " + FILE, 3);
+    } catch (err) {
+        app.alert("Failed, not saved:\n" + err, 1);
+    } finally {
+        doc.closeDoc(true);                             // true = no save prompt
+    }
+}},
+
+
+
+
+
+{ name: "-" },
+{ name: "add_Highlight_thisPage", run: function () {
+    // rev 2026-10-10-h
+    var vpage=this.pageNum;
+    var vbox=this.getPageBox("Crop",vpage);
+    this.addAnnot({
+        page:vpage,
+        type:"Square",
+        rect:(new Matrix2D).fromRotated(this,vpage).transform([10,10,vbox[2]-10,vbox[1]-10]),
+        strokeColor:["RGB",1,0,1],
+        fillColor:["RGB",1,0,1],
+        borderEffectStyle:"S",
+        author:"U355691",
+        opacity:0.30499267578125,
+        width:0,
+        subject:"magenta"
+    });
+}},
+
+{ name: "add_Cloud_thisPage", run: function () {
+    var vpage=this.pageNum;
+    vbox=this.getPageBox("Crop",vpage);
+    var vbei=app.response({cQuestion:"Border Effect Intensity:",cTitle:"Curve Size",cDefault:"0.75"});
+    if(vbei===null)exit;
+    vbei=Number(vbei);
+    var vwidth=app.response({cQuestion:"Border Width:",cTitle:"Thickness",cDefault:"0.75"});
+    if(vwidth===null)exit;
+    vwidth=Number(vwidth);
+    this.addAnnot({
+        page:vpage,
+        type:"Square",
+        rect:(new Matrix2D).fromRotated(this,vpage).transform([10,10,vbox[2]-10,vbox[1]-10]),
+        strokeColor:color.red,
+        fillColor:color.transparent,
+        width:vwidth,
+        borderEffectStyle:"C",
+        borderEffectIntensity:vbei,
+        author:"U355691",
+        opacity:1,
+        subject:"cloud"
+    });
+}},
+
+
+{ name: "add_Cloud_allPages", run: function () {
+    var vbei=app.response({cQuestion:"Border Effect Intensity:",cTitle:"Curve Size",cDefault:"0.75"});
+    if(vbei===null)return;
+    vbei=Number(vbei);
+    var vwidth=app.response({cQuestion:"Border Width:",cTitle:"Thickness",cDefault:"0.75"});
+    if(vwidth===null)return;
+    vwidth=Number(vwidth);
+    for(var vpage=0;vpage<this.numPages;vpage++){
+        var vbox=this.getPageBox("Crop",vpage);
+        this.addAnnot({
+            page:vpage,
+            type:"Square",
+            rect:(new Matrix2D).fromRotated(this,vpage).transform([10,10,vbox[2]-10,vbox[1]-10]),
+            strokeColor:color.red,
+            fillColor:color.transparent,
+            width:vwidth,
+            borderEffectStyle:"C",
+            borderEffectIntensity:vbei,
+            author:"U355691",
+            opacity:1,
+            subject:"cloud"
+        });
+    }
+}},
+
+{ name: "-" },
+{ name: "saveAs_thisFile", run: function () {
+    var n = app.popUpMenu("_n1", "_o1", "_n2", "_o2", "Custom...");
+    var f = n === "Custom..." ? app.response("Filename:", "Save As", "_n1") : n;
+
+    if (f) {
+        //this.saveAs("/c/jo/diff/" + f + ".pdf");
+        this.saveAs("/c/Users/U355691/Downloads/jo/diff/" + f + ".pdf");
+        app.alert(f + ".pdf Saved!", 3);
+    }
+}},
+
+{ name: "-" },
+
+{ name: "magenta", run: function () {
+    for (var i = 0; i < selectedAnnots.length; i++) {
+        var p = selectedAnnots[i];
+        p.author = "U355691";
+        p.subject = "magenta";
+        p.strokeColor = ["RGB", 1, 0, 1];
+        p.fillColor = ["RGB", 1, 0, 1];
+        p.opacity = 0.30499267578125;
+        p.width = 0;
+        p.borderEffectStyle = "S";
+        //p.richContents = p.richContents.map(function (r) {
+            //r.textSize = 12;
+            //r.textColor = color.red;
+            //return r;
+        //});
+    }
+}},
+
+
+
+
+
+{ name: "txtBox2", run: function () {
+    for (var i = 0; i < selectedAnnots.length; i++) {
+        var p = selectedAnnots[i];
+        p.author = "U355691";
+        p.subject = "Text Box";
+        p.strokeColor = ["RGB", 1, 0, 0];
+        p.fillColor = ["RGB", 1, 1, 0.666656494140625];
+        p.opacity = 1;
+        p.width = 0.5;
+        p.borderEffectStyle = "S";
+        p.alignment = 0;                 // annotation: 0 = left, 1 = center, 2 = right
+
+        p.richContents = p.richContents.map(function (r) {
+            r.textSize = 8;
+            r.textColor = color.red;
+            r.fontFamily = ["Arial Narrow"];      // span font
+            r.fontWeight = 400;          // 400 = normal, 700 = bold
+            r.fontStyle = "normal";      // "normal" or "italic"
+            r.underline = false;
+            r.strikethrough = false;
+            r.alignment = "left";        // span: "left", "center", or "right"
+            return r;
+        });
+    }
+}},
+
+
+{ name: "cyan", group: "color", run: function () {
+    for (var i = 0; i < selectedAnnots.length; i++) {
+        var p = selectedAnnots[i];
+        p.author = "U355691";
+        p.subject = "cyan";
+        p.strokeColor = ["RGB", 0, 1, 1];
+        p.fillColor = ["RGB", 0, 1, 1];
+        p.opacity = 0.30499267578125;
+        p.width = 0;
+        p.borderEffectStyle = "S";
+        //p.richContents = p.richContents.map(function (r) {
+            //r.textSize = 12;
+            //r.textColor = color.red;
+            //return r;
+        //});
+    }
+}},
+
+{ name: "green", group: "color", run: function () {
+    for (var i = 0; i < selectedAnnots.length; i++) {
+        var p = selectedAnnots[i];
+        p.author = "U355691";
+        p.subject = "green";
+        p.strokeColor = ["RGB", 0, 1, 0];
+        p.fillColor = ["RGB", 0, 1, 0];
+        p.opacity = 0.30499267578125;
+        p.width = 0;
+        p.borderEffectStyle = "S";
+        //p.richContents = p.richContents.map(function (r) {
+            //r.textSize = 12;
+            //r.textColor = color.red;
+            //return r;
+        //});
+    }
+}},
+
+
+{ name: "blue", group: "color", run: function () {
+    for (var i = 0; i < selectedAnnots.length; i++) {
+        var p = selectedAnnots[i];
+        p.author = "U355691";
+        p.subject = "blue";
+        p.strokeColor = ["RGB", 0, 0, 1];
+        p.fillColor = ["RGB", 0, 0, 1];
+        p.opacity = 0.30499267578125;
+        p.width = 0;
+        p.borderEffectStyle = "S";
+        //p.richContents = p.richContents.map(function (r) {
+            //r.textSize = 12;
+            //r.textColor = color.red;
+            //return r;
+        //});
+    }
+}},
+
+{ name: "yellow", group: "color", run: function () {
+    for (var i = 0; i < selectedAnnots.length; i++) {
+        var p = selectedAnnots[i];
+        p.author = "U355691";
+        p.subject = "yellow";
+        p.strokeColor = ["RGB", 1, 1, 0];
+        p.fillColor = ["RGB", 1, 1, 0];
+        p.opacity = 0.30499267578125;
+        p.width = 0;
+        p.borderEffectStyle = "S";
+        //p.richContents = p.richContents.map(function (r) {
+            //r.textSize = 12;
+            //r.textColor = color.red;
+            //return r;
+        //});
+    }
+}},
+
+
+
+{ name: "inv", group: "color", run: function () {
+    for (var i = 0; i < selectedAnnots.length; i++) {
+        var p = selectedAnnots[i];
+        p.author = "U355691";
+        p.subject = "inv";
+        p.strokeColor = ["RGB", 0, 0, 1];
+        p.fillColor = ["RGB", 1,0.666656494140625,0.75];
+        p.opacity = 1;
+        p.width = 0;
+        p.borderEffectStyle = "S";
+        p.richContents = p.richContents.map(function (r) {
+            r.textSize = 2;
+            r.textColor = color.blue;
+            return r;
+        });
+    }
+}},
+
+{ name: "-" },
+
+{ name: "rev_textSize_thisAnnot", run: function () {
+    var s = Number(app.response("Input size:", "", String(selectedAnnots[0].getProps().richContents[0].textSize)));
+    if (s > 0) {
+        selectedAnnots.forEach(function (a) {
+            var p = a.getProps();
+            p.richContents.forEach(function (r) { r.textSize = s; });
+            a.setProps(p);
+        });
+    }
+}},
+
+{ name: "rev_font_thisAnnot", run: function () {
+    var f = app.response("Input font:", "", String((selectedAnnots[0].getProps().richContents[0].fontFamily || ["Arial"])[0]));
+    if (f) {
+        selectedAnnots.forEach(function (a) {
+            var p = a.getProps();
+            p.richContents.forEach(function (r) { r.fontFamily = [f]; });
+            a.setProps(p);
+        });
+    }
+}},
+
+
+{ name: "rev_textColor_thisAnnot", run: function () {
+    var c = app.response("Color (name or r,g,b):", "", "red");
+    if (c) {
+        var col = color[c.trim().toLowerCase()] || ["RGB"].concat(c.split(",").map(Number));
+        selectedAnnots.forEach(function (a) {
+            var p = a.getProps();
+            p.richContents.forEach(function (r) { r.textColor = col; });
+            a.setProps(p);
+        });
+    }
+}},
+
+
+
+
+{ name: "rev_fillColor_thisAnnot", run: function () {
+    var c = app.response("Fill color (name or r,g,b):", "", "red");
+    var r = c && app.response("Opacity (0-1):", "", "0.30499267578125"), o = Number(r);
+    if (c && r !== null && o >= 0 && o <= 1) {
+        var col = color[c.trim().toLowerCase()] || ["RGB"].concat(c.split(",").map(Number));
+        selectedAnnots.forEach(function (a) {
+            a.setProps({ fillColor: col, opacity: o });
+        });
+    }
+}},
+
+{ name: "-" },
+
+{ name: "-" },
+
+
+{ name: "copyStyleLocation", group: "style", run: function () {
+    var s = selectedAnnots[0];
+    if (!s) return app.alert("Select an annotation first.");
+    var t = (s.richContents && s.richContents[0]) || {};
+    global.copiedStyleLocation = {
+        rect: (new Matrix2D).fromRotated(this, s.page).invert().transform(s.rect),
+        strokeColor: s.strokeColor,
+        fillColor: s.fillColor,
+        opacity: s.opacity,
+        width: s.width,
+        style: s.style,
+        dash: s.dash,
+        borderEffectStyle: s.borderEffectStyle,
+        borderEffectIntensity: s.borderEffectIntensity,
+        arrowBegin: s.arrowBegin,
+        arrowEnd: s.arrowEnd,
+        textFont: s.textFont,
+        alignment: s.alignment,
+        textSize: t.textSize,
+        textColor: t.textColor,
+        fontFamily: t.fontFamily,
+        fontWeight: t.fontWeight,
+        fontStyle: t.fontStyle,
+        underline: t.underline,
+        strikethrough: t.strikethrough,
+        textAlign: t.alignment
+    };
+}},
+
+{ name: "pasteStyleLocation", group: "style", run: function () {
+    var c = global.copiedStyleLocation;
+    if (!c) return app.alert("Copy a style and location first.");
+    var list = Array.prototype.slice.call(selectedAnnots);
+    function set(p, k, v) { if (v === undefined) return; try { p[k] = v; } catch (e) {} }
+    for (var i = 0; i < list.length; i++) {
+        var p = list[i];
+        set(p, "strokeColor", c.strokeColor);
+        set(p, "fillColor", c.fillColor);
+        set(p, "opacity", c.opacity);
+        set(p, "width", c.width);
+        set(p, "style", c.style);
+        set(p, "dash", c.dash);
+        set(p, "borderEffectStyle", c.borderEffectStyle);
+        set(p, "borderEffectIntensity", c.borderEffectIntensity);
+        set(p, "arrowBegin", c.arrowBegin);
+        set(p, "arrowEnd", c.arrowEnd);
+        set(p, "textFont", c.textFont);
+        set(p, "alignment", c.alignment);
+        if (p.richContents && p.richContents.length) try {
+            p.richContents = p.richContents.map(function (r) {
+                set(r, "textSize", c.textSize);
+                set(r, "textColor", c.textColor);
+                set(r, "fontFamily", c.fontFamily);
+                set(r, "fontWeight", c.fontWeight);
+                set(r, "fontStyle", c.fontStyle);
+                set(r, "underline", c.underline);
+                set(r, "strikethrough", c.strikethrough);
+                set(r, "alignment", c.textAlign);
+                return r;
+            });
+        } catch (e) {}
+        set(p, "rect", (new Matrix2D).fromRotated(this, p.page).transform(c.rect));
+    }
+}},
+
+
+{ name: "copyStyle", group: "style", run: function () {
+    var s = selectedAnnots[0];
+    if (!s) return app.alert("Select an annotation first.");
+    var t = (s.richContents && s.richContents[0]) || {};
+    global.copiedStyle = {
+        strokeColor: s.strokeColor,
+        fillColor: s.fillColor,
+        opacity: s.opacity,
+        width: s.width,
+        style: s.style,
+        dash: s.dash,
+        borderEffectStyle: s.borderEffectStyle,
+        borderEffectIntensity: s.borderEffectIntensity,
+        arrowBegin: s.arrowBegin,
+        arrowEnd: s.arrowEnd,
+        textFont: s.textFont,
+        alignment: s.alignment,
+        textSize: t.textSize,
+        textColor: t.textColor,
+        fontFamily: t.fontFamily,
+        fontWeight: t.fontWeight,
+        fontStyle: t.fontStyle,
+        underline: t.underline,
+        strikethrough: t.strikethrough,
+        textAlign: t.alignment
+    };
+}},
+
+{ name: "pasteStyle", group: "style", run: function () {
+    var c = global.copiedStyle;
+    if (!c) return app.alert("Copy a style first.");
+    var list = Array.prototype.slice.call(selectedAnnots);
+    function set(p, k, v) { if (v === undefined) return; try { p[k] = v; } catch (e) {} }
+    for (var i = 0; i < list.length; i++) {
+        var p = list[i];
+        set(p, "strokeColor", c.strokeColor);
+        set(p, "fillColor", c.fillColor);
+        set(p, "opacity", c.opacity);
+        set(p, "width", c.width);
+        set(p, "style", c.style);
+        set(p, "dash", c.dash);
+        set(p, "borderEffectStyle", c.borderEffectStyle);
+        set(p, "borderEffectIntensity", c.borderEffectIntensity);
+        set(p, "arrowBegin", c.arrowBegin);
+        set(p, "arrowEnd", c.arrowEnd);
+        set(p, "textFont", c.textFont);
+        set(p, "alignment", c.alignment);
+        if (p.richContents && p.richContents.length) try {
+            p.richContents = p.richContents.map(function (r) {
+                set(r, "textSize", c.textSize);
+                set(r, "textColor", c.textColor);
+                set(r, "fontFamily", c.fontFamily);
+                set(r, "fontWeight", c.fontWeight);
+                set(r, "fontStyle", c.fontStyle);
+                set(r, "underline", c.underline);
+                set(r, "strikethrough", c.strikethrough);
+                set(r, "alignment", c.textAlign);
+                return r;
+            });
+        } catch (e) {}
+    }
+}},
+
+{ name: "copyLocation", group: "style", run: function () {
+    var s = selectedAnnots[0];
+    if (!s) return app.alert("Select an annotation first.");
+    global.copiedLocation = {
+        rect: (new Matrix2D).fromRotated(this, s.page).invert().transform(s.rect)
+    };
+}},
+
+{ name: "pasteLocation", group: "style", run: function () {
+    var c = global.copiedLocation;
+    if (!c) return app.alert("Copy a location first.");
+    var list = Array.prototype.slice.call(selectedAnnots);
+    function set(p, k, v) { try { p[k] = v; } catch (e) {} }
+    for (var i = 0; i < list.length; i++) {
+        var p = list[i];
+        set(p, "rect", (new Matrix2D).fromRotated(this, p.page).transform(c.rect));
+    }
+}},
+
+
+
+{ name: "-" },
+
+{ name: "selAnnot_props", group: "props", run: function () {
+    var t = (selectedAnnots || []).map(function (a) {
+        var p = a.getProps(), s = [];
+        for (var k in p) s.push(k + ": " + p[k]);
+        return s.sort().join("\r");
+    }).join("\r\r");
+    t && app.execDialog({
+        initialize: function (d) { d.load({ txt1: t }); },
+        description: { name: "Props", elements: [{ type: "view", elements: [
+            { type: "edit_text", item_id: "txt1", multiline: true, readonly: true, font: "palette", width: 600, height: 400 },
+            { type: "ok" }
+        ] }] }
+    });
+}},
+
+
+{ name: "show_pageProps", group: "props", run: function () {
+    var n = this.pageNum;
+    var box = this.getPageBox("Crop", n);
+    var w = Math.abs(box[2] - box[0]) / 72;
+    var h = Math.abs(box[3] - box[1]) / 72;
+
+    var text = [
+        "filename: " + this.documentFileName,
+        "location: " + this.path,
+        "filesize: " + (this.filesize / 1024).toFixed(1) + " KB",
+        "page size: " + w.toFixed(2) + " x " + h.toFixed(2) + " in",
+        ""
+    ];
+
+    ["Art", "Bleed", "Crop", "Media", "Trim"].forEach(function (b) {
+        text.push(b + "Box: " + this.getPageBox(b, n));
+    }, this);
+
+    text.push(
+        "page: " + (n + 1) + "/" + this.numPages,
+        "label: " + this.getPageLabel(n),
+        "rotation: " + this.getPageRotation(n),
+        "words: " + this.getPageNumWords(n),
+        "annots: " + (this.getAnnots({ nPage: n }) || []).length
+    );
+
+    app.execDialog({
+        initialize: function (d) { d.load({ txt1: text.join("\r") }); },
+        description: {
+            name: "Page props",
+            elements: [{ type: "view", elements: [
+                { type: "edit_text", item_id: "txt1", multiline: true, readonly: true, width: 400, height: 260 },
+                { type: "ok" }
+            ] }]
+        }
+    });
+}},
+
+
+
+{ name: "-" },
+
+{ name: "lockTsel", group: "Lock", run: function () {
+    (this.selectedAnnots || []).forEach(function (a) { a.lock = true; });
+}},
+
+{ name: "lockFsel", group: "Lock", run: function () {
+    (this.selectedAnnots || []).forEach(function (a) { a.lock = false; });
+}},
+
+{ name: "readOnlyTsel", group: "Lock", run: function () {
+    (this.selectedAnnots || []).forEach(function (a) { a.readOnly = true; });
+}},
+
+{ name: "readOnlyFsel", group: "Lock", run: function () {
+    (this.selectedAnnots || []).forEach(function (a) { a.readOnly = false; });
+}},
+
+
+{ name: "extComments", group: "comments", run: function () {
+    this.syncAnnotScan();
+    var t = (this.getAnnots() || []).map(function (a) {
+        return a.author + "_" + String(a.contents).replace(/[\r\n]+/g, " ") + "_" + (a.page + 1);
+    }).join("\r");
+    t && app.execDialog({
+        initialize: function (d) { d.load({ txt1: t }); },
+        description: { name: "Comments", elements: [{ type: "view", elements: [
+            { type: "edit_text", item_id: "txt1", multiline: true, readonly: true, font: "palette", width: 600, height: 400 },
+            { type: "ok" }
+        ] }] }
+    });
+}},
+
+{ name: "sumSubject", group: "commentsexploded", run: function () {
+    this.syncAnnotScan();
+    var A = this.getAnnots() || [];
+    if (!A.length) return app.alert("No comments found.", 3);
+    function clean(v) { return String(v == null ? "" : v).replace(/\s+/g, " ").replace(/^ | $/g, "") || "(none)"; }
+    function build(xl) {
+        var c = {}, rows = [], k;
+        A.forEach(function (a) { var v = clean(a.subject); (c["k:" + v] = c["k:" + v] || [v, 0])[1]++; });
+        for (k in c) rows.push(c[k]);
+        rows = rows.sort(function (x, y) { return y[1] - x[1] || (x[0] < y[0] ? -1 : 1); }).map(function (r) {
+            return xl ? r.join("\t") : (r[0].length > 60 ? r[0].slice(0, 57) + "..." : r[0]) + "_" + r[1];
+        });
+        return ["Total" + (xl ? "\t" : "_") + A.length, "", "SUBJECT" + (xl ? "\tCOUNT" : "")]
+            .concat(rows.length ? rows : ["(none)"]).join("\r");
+    }
+    function load(x) { return function (d) { d.load({ txt1: build(x) }); }; }
+    app.execDialog({ initialize: load(false), btn1: load(false), btn2: load(true),
+        description: { name: "Subject", elements: [{ type: "view", elements: [
+            { type: "view", align_children: "align_row", elements: [
+                { type: "button", item_id: "btn1", name: "Reading view" },
+                { type: "button", item_id: "btn2", name: "Excel view" }] },
+            { type: "edit_text", item_id: "txt1", multiline: true, readonly: true, font: "palette", width: 600, height: 500 },
+            { type: "ok" }] }] } });
+}},
+
+{ name: "sumAuthorSubject", group: "commentsexploded", run: function () {
+    this.syncAnnotScan();
+    var A = this.getAnnots() || [];
+    if (!A.length) return app.alert("No comments found.", 3);
+    function clean(v) { return String(v == null ? "" : v).replace(/\s+/g, " ").replace(/^ | $/g, "") || "(none)"; }
+    function count(key) {
+        var c = {}, r = [], k;
+        A.forEach(function (a) { var v = clean(a[key]); (c["k:" + v] = c["k:" + v] || [v, 0])[1]++; });
+        for (k in c) r.push(c[k]);
+        return r.sort(function (x, y) { return y[1] - x[1] || (x[0] < y[0] ? -1 : 1); });
+    }
+    function build(xl) {
+        var cols = count("subject").map(function (s) { return s[0]; }), m = {}, rows = [];
+        A.forEach(function (a) { var k = clean(a.author) + "\t" + clean(a.subject); m[k] = (m[k] || 0) + 1; });
+        count("author").forEach(function (r) {
+            function g(c) { return m[r[0] + "\t" + c] || 0; }
+            if (xl) return rows.push([r[0]].concat(cols.map(g), r[1]).join("\t"));
+            cols.filter(g).sort(function (x, y) { return g(y) - g(x); })
+                .forEach(function (c) { rows.push(r[0] + "_" + c + "_" + g(c)); });
+        });
+        return ["Total" + (xl ? "\t" : "_") + A.length, "", "AUTHOR x SUBJECT" + (xl ? "\t" + cols.join("\t") + "\tTOTAL" : "")]
+            .concat(rows.length ? rows : ["(none)"]).join("\r");
+    }
+    function load(x) { return function (d) { d.load({ txt1: build(x) }); }; }
+    app.execDialog({ initialize: load(false), btn1: load(false), btn2: load(true),
+        description: { name: "Author x Subject", elements: [{ type: "view", elements: [
+            { type: "view", align_children: "align_row", elements: [
+                { type: "button", item_id: "btn1", name: "Reading view" },
+                { type: "button", item_id: "btn2", name: "Excel view" }] },
+            { type: "edit_text", item_id: "txt1", multiline: true, readonly: true, font: "palette", width: 600, height: 500 },
+            { type: "ok" }] }] } });
+}},
+
+{ name: "sumFlags", group: "commentsexploded", run: function () {
+    this.syncAnnotScan();
+    var A = this.getAnnots() || [];
+    if (!A.length) return app.alert("No comments found.", 3);
+    function build(xl) {
+        function n(f) { return A.filter(f).length; }
+        var rows = [["Hidden", n(function (a) { return a.hidden || a.noView; })],
+            ["Non-printing", n(function (a) { return !a.print; })],
+            ["Locked", n(function (a) { return a.lock; })],
+            ["Empty text", n(function (a) { return !/\S/.test(a.contents || ""); })]]
+            .map(function (r) { return r.join(xl ? "\t" : "_"); });
+        return ["Total" + (xl ? "\t" : "_") + A.length, "", "FLAGS" + (xl ? "\tCOUNT" : "")]
+            .concat(rows.length ? rows : ["(none)"]).join("\r");
+    }
+    function load(x) { return function (d) { d.load({ txt1: build(x) }); }; }
+    app.execDialog({ initialize: load(false), btn1: load(false), btn2: load(true),
+        description: { name: "Flags", elements: [{ type: "view", elements: [
+            { type: "view", align_children: "align_row", elements: [
+                { type: "button", item_id: "btn1", name: "Reading view" },
+                { type: "button", item_id: "btn2", name: "Excel view" }] },
+            { type: "edit_text", item_id: "txt1", multiline: true, readonly: true, font: "palette", width: 600, height: 500 },
+            { type: "ok" }] }] } });
+}},
+
+{ name: "sumSameContents", group: "commentsexploded", run: function () {
+    this.syncAnnotScan();
+    var A = this.getAnnots() || [];
+    if (!A.length) return app.alert("No comments found.", 3);
+    function clean(v) { return String(v == null ? "" : v).replace(/\s+/g, " ").replace(/^ | $/g, "") || "(none)"; }
+    function build(xl) {
+        var c = {}, rows = [], k;
+        A.forEach(function (a) { var v = clean(a.contents); (c["k:" + v.toLowerCase()] = c["k:" + v.toLowerCase()] || [v, 0])[1]++; });
+        for (k in c) rows.push(c[k]);
+        rows = rows.filter(function (r) { return r[1] > 1 && r[0] != "(none)"; }).sort(function (x, y) { return y[1] - x[1] || (x[0] < y[0] ? -1 : 1); }).map(function (r) {
+            return xl ? r.join("\t") : (r[0].length > 60 ? r[0].slice(0, 57) + "..." : r[0]) + "_" + r[1];
+        });
+        return ["Total" + (xl ? "\t" : "_") + A.length, "", "SAME CONTENTS (2+)" + (xl ? "\tCOUNT" : "")]
+            .concat(rows.length ? rows : ["(none)"]).join("\r");
+    }
+    function load(x) { return function (d) { d.load({ txt1: build(x) }); }; }
+    app.execDialog({ initialize: load(false), btn1: load(false), btn2: load(true),
+        description: { name: "Same Contents", elements: [{ type: "view", elements: [
+            { type: "view", align_children: "align_row", elements: [
+                { type: "button", item_id: "btn1", name: "Reading view" },
+                { type: "button", item_id: "btn2", name: "Excel view" }] },
+            { type: "edit_text", item_id: "txt1", multiline: true, readonly: true, font: "palette", width: 600, height: 500 },
+            { type: "ok" }] }] } });
+}},
+
+{ name: "sumAuthor", group: "commentsexploded", run: function () {
+    this.syncAnnotScan();
+    var A = this.getAnnots() || [];
+    if (!A.length) return app.alert("No comments found.", 3);
+    function clean(v) { return String(v == null ? "" : v).replace(/\s+/g, " ").replace(/^ | $/g, "") || "(none)"; }
+    function build(xl) {
+        var c = {}, rows = [], k;
+        A.forEach(function (a) { var v = clean(a.author); (c["k:" + v] = c["k:" + v] || [v, 0])[1]++; });
+        for (k in c) rows.push(c[k]);
+        rows = rows.sort(function (x, y) { return y[1] - x[1] || (x[0] < y[0] ? -1 : 1); }).map(function (r) {
+            return xl ? r.join("\t") : (r[0].length > 60 ? r[0].slice(0, 57) + "..." : r[0]) + "_" + r[1];
+        });
+        return ["Total" + (xl ? "\t" : "_") + A.length, "", "AUTHOR" + (xl ? "\tCOUNT" : "")]
+            .concat(rows.length ? rows : ["(none)"]).join("\r");
+    }
+    function load(x) { return function (d) { d.load({ txt1: build(x) }); }; }
+    app.execDialog({ initialize: load(false), btn1: load(false), btn2: load(true),
+        description: { name: "Author", elements: [{ type: "view", elements: [
+            { type: "view", align_children: "align_row", elements: [
+                { type: "button", item_id: "btn1", name: "Reading view" },
+                { type: "button", item_id: "btn2", name: "Excel view" }] },
+            { type: "edit_text", item_id: "txt1", multiline: true, readonly: true, font: "palette", width: 600, height: 500 },
+            { type: "ok" }] }] } });
+}},
+
+{ name: "sumType", group: "commentsexploded", run: function () {
+    this.syncAnnotScan();
+    var A = this.getAnnots() || [];
+    if (!A.length) return app.alert("No comments found.", 3);
+    function clean(v) { return String(v == null ? "" : v).replace(/\s+/g, " ").replace(/^ | $/g, "") || "(none)"; }
+    function build(xl) {
+        var c = {}, rows = [], k;
+        A.forEach(function (a) { var v = clean(a.type); (c["k:" + v] = c["k:" + v] || [v, 0])[1]++; });
+        for (k in c) rows.push(c[k]);
+        rows = rows.sort(function (x, y) { return y[1] - x[1] || (x[0] < y[0] ? -1 : 1); }).map(function (r) {
+            return xl ? r.join("\t") : (r[0].length > 60 ? r[0].slice(0, 57) + "..." : r[0]) + "_" + r[1];
+        });
+        return ["Total" + (xl ? "\t" : "_") + A.length, "", "TYPE" + (xl ? "\tCOUNT" : "")]
+            .concat(rows.length ? rows : ["(none)"]).join("\r");
+    }
+    function load(x) { return function (d) { d.load({ txt1: build(x) }); }; }
+    app.execDialog({ initialize: load(false), btn1: load(false), btn2: load(true),
+        description: { name: "Type", elements: [{ type: "view", elements: [
+            { type: "view", align_children: "align_row", elements: [
+                { type: "button", item_id: "btn1", name: "Reading view" },
+                { type: "button", item_id: "btn2", name: "Excel view" }] },
+            { type: "edit_text", item_id: "txt1", multiline: true, readonly: true, font: "palette", width: 600, height: 500 },
+            { type: "ok" }] }] } });
+}},
+
+{ name: "sumHiddenByPage", group: "commentsexploded", run: function () {
+    this.syncAnnotScan();
+    var A = this.getAnnots() || [];
+    if (!A.length) return app.alert("No comments found.", 3);
+    function clean(v) { return String(v == null ? "" : v).replace(/\s+/g, " ").replace(/^ | $/g, "") || "(none)"; }
+    var H = A.filter(function (a) { return a.hidden || a.noView; }).sort(function (x, y) {
+        var p = clean(x.author), q = clean(y.author);
+        return p < q ? -1 : p > q ? 1 : x.page - y.page;
+    });
+    function build(xl) {
+        var G = [];
+        H.forEach(function (a) {
+            var n = clean(a.author), l = G[G.length - 1];
+            if (l && l[0] == n && l[1] == a.page + 1) l[2]++; else G.push([n, a.page + 1, 1]);
+        });
+        var rows = G.map(function (g) { return xl ? g.join("\t") : g[0] + "_p" + g[1] + "_" + g[2]; });
+        return ["Total" + (xl ? "\t" : "_") + A.length, "", xl ? "HIDDEN AUTHOR\tPAGE\tCOUNT" : "HIDDEN BY AUTHOR/PAGE"]
+            .concat(rows.length ? rows : ["(none)"]).join("\r");
+    }
+    function load(x) { return function (d) { d.load({ txt1: build(x) }); }; }
+    app.execDialog({ initialize: load(false), btn1: load(false), btn2: load(true),
+        description: { name: "Hidden by Author/Page", elements: [{ type: "view", elements: [
+            { type: "view", align_children: "align_row", elements: [
+                { type: "button", item_id: "btn1", name: "Reading view" },
+                { type: "button", item_id: "btn2", name: "Excel view" }] },
+            { type: "edit_text", item_id: "txt1", multiline: true, readonly: true, font: "palette", width: 600, height: 500 },
+            { type: "ok" }] }] } });
+}},
+
+{ name: "sumPage", group: "commentsexploded", run: function () {
+    this.syncAnnotScan();
+    var A = this.getAnnots() || [];
+    if (!A.length) return app.alert("No comments found.", 3);
+    function clean(v) { return String(v == null ? "" : v).replace(/\s+/g, " ").replace(/^ | $/g, "") || "(none)"; }
+    function build(xl) {
+        var c = {}, rows = [], k;
+        A.forEach(function (a) { var v = clean(a.page + 1); (c["k:" + v] = c["k:" + v] || [v, 0])[1]++; });
+        for (k in c) rows.push(c[k]);
+        rows = rows.sort(function (x, y) { return x[0] - y[0]; }).map(function (r) {
+            return xl ? r.join("\t") : "p" + (r[0].length > 60 ? r[0].slice(0, 57) + "..." : r[0]) + "_" + r[1];
+        });
+        return ["Total" + (xl ? "\t" : "_") + A.length, "", "PAGE" + (xl ? "\tCOUNT" : "")]
+            .concat(rows.length ? rows : ["(none)"]).join("\r");
+    }
+    function load(x) { return function (d) { d.load({ txt1: build(x) }); }; }
+    app.execDialog({ initialize: load(false), btn1: load(false), btn2: load(true),
+        description: { name: "Page", elements: [{ type: "view", elements: [
+            { type: "view", align_children: "align_row", elements: [
+                { type: "button", item_id: "btn1", name: "Reading view" },
+                { type: "button", item_id: "btn2", name: "Excel view" }] },
+            { type: "edit_text", item_id: "txt1", multiline: true, readonly: true, font: "palette", width: 600, height: 500 },
+            { type: "ok" }] }] } });
+}},
+
+{ name: "listBookmarksByPage", group: "commentsexploded", run: function () {
+    var doc = this, R = doc.bookmarkRoot.children;
+    if (!R) return app.alert("No bookmarks found.", 3);
+    var xl = false, topOnly = false, noPage = false, B = [], end = doc.numPages - 1;
+    function clean(v) { return String(v == null ? "" : v).replace(/\s+/g, " ").replace(/^ | $/g, "") || "(none)"; }
+    function jump(b, from) {
+        doc.pageNum = from;
+        try { b.execute(); } catch (e) {}
+        return doc.pageNum;
+    }
+    function pageOf(b) {   // bookmarks have no page property, so run it and see where we land
+        var p = jump(b, 0);
+        if (p != 0 || end == 0) return p;
+        p = jump(b, end);
+        return p == end ? -1 : p;   // never moved = no page link
+    }
+    function walk(list, level, parent) {
+        for (var i = 0; i < list.length; i++) {
+            var b = list[i], n = clean(b.name);
+            B.push({ i: B.length, page: pageOf(b), name: n, level: level, parent: parent });
+            if (b.children) walk(b.children, level + 1, n);
+        }
+    }
+    // scan once, before the dialog opens, then put the view back
+    var pg0 = doc.pageNum, lay = doc.layout, zm = doc.zoom, zt = doc.zoomType;
+    doc.layout = "SinglePage";
+    walk(R, 1, "(none)");
+    doc.layout = lay; doc.pageNum = pg0; doc.zoom = zm; doc.zoomType = zt;
+
+    function key(b) { return b.page < 0 ? doc.numPages : b.page; }   // no-page items go last
+    function build() {
+        var L = B.filter(function (b) {
+            return (!topOnly || b.level == 1) && (!noPage || b.page < 0);
+        }).sort(function (x, y) {
+            return key(x) - key(y) || x.i - y.i;   // same page keeps bookmark order
+        });
+        var rows = L.map(function (b) {
+            var pg = b.page < 0 ? "?" : b.page + 1;
+            return xl ? [pg, b.name, b.level, b.parent].join("\t") : "p" + pg + "_" + b.name;
+        });
+        return ["Total" + (xl ? "\t" : "_") + L.length, "", (noPage ? "NO PAGE " : "") + (topOnly ? "TOP LEVEL " : "") + "BOOKMARKS" + (xl ? " PAGE\tNAME\tLEVEL\tPARENT" : " BY PAGE")]
+            .concat(rows.length ? rows : ["(none)"]).join("\r");
+    }
+    function redo(d) {
+        var v = d.store();
+        topOnly = v.chk1; noPage = v.chk2;
+        d.end("redo");   // reopen so the text gets highlighted again
+    }
+    var dlg = {
+        initialize: function (d) { d.load({ chk1: topOnly, chk2: noPage, txt1: build() }); },
+        chk1: redo, chk2: redo,
+        btn1: function (d) { xl = false; redo(d); },
+        btn2: function (d) { xl = true; redo(d); },
+        description: { name: "Bookmarks by Page", first_tab: "txt1", elements: [{ type: "view", elements: [
+            { type: "view", align_children: "align_row", elements: [
+                { type: "button", item_id: "btn1", name: "Reading view" },
+                { type: "button", item_id: "btn2", name: "Excel view" },
+                { type: "check_box", item_id: "chk1", name: "Top level only" },
+                { type: "check_box", item_id: "chk2", name: "No page only" }] },
+            { type: "edit_text", item_id: "txt1", multiline: true, font: "palette", width: 600, height: 500 },
+            { type: "ok" }] }] }
+    };
+    while (app.execDialog(dlg) == "redo");
+}},
+
+{ name: "sumCommentsByPage", group: "commentsexploded", run: function () {
+    this.syncAnnotScan();
+    var A = this.getAnnots() || [];
+    if (!A.length) return app.alert("No comments found.", 3);
+    var xl = false, stamps = false, hid = false;
+    function clean(v) { return String(v == null ? "" : v).replace(/\s+/g, " ").replace(/^ | $/g, "") || "(none)"; }
+    function cmp(p, q) { return p < q ? -1 : p > q ? 1 : 0; }
+    function day(a) {   // use a.creationDate first if you want the created date
+        var d = a.modDate || a.creationDate;
+        return d ? util.printd("yyyy-mm-dd", d) : "(none)";
+    }
+    function build() {
+        var rows = [], last = "";
+        var L = A.filter(function (a) {
+            return (!stamps || a.type == "Stamp") && (!hid || a.hidden || a.noView);
+        }).sort(function (x, y) {
+            return x.page - y.page || cmp(day(x), day(y)) || cmp(clean(x.author), clean(y.author));
+        });
+        L.forEach(function (a) {
+            var pg = "p" + (a.page + 1), t = clean(a.contents), st = a.type == "Stamp";
+            if (!xl && t.length > 40) t = t.slice(0, 37) + "...";
+            var f = [clean(a.author), clean(a.subject), day(a), t];
+            if (xl) return rows.push([a.page + 1].concat(f, a.type, st ? [clean(a.AP), clean(a.APCosObj)] : ["", ""]).join("\t"));
+            if (st) f.push(clean(a.AP), clean(a.APCosObj));
+            if (pg != last) rows.push(last = pg);
+            rows.push(f.join("_"));
+        });
+        return ["Total" + (xl ? "\t" : "_") + L.length, "", (hid ? "HIDDEN " : "") + (stamps ? "STAMPS" : "COMMENTS") + (xl ? " PAGE\tAUTHOR\tSUBJECT\tDATE\tCONTENTS\tTYPE\tAP\tAPCosObj" : " BY PAGE")]
+            .concat(rows.length ? rows : ["(none)"]).join("\r");
+    }
+    function redo(d) {
+        var v = d.store();
+        stamps = v.chk1; hid = v.chk2;
+        d.end("redo");   // reopen so the text gets highlighted again
+    }
+    var dlg = {
+        initialize: function (d) { d.load({ chk1: stamps, chk2: hid, txt1: build() }); },
+        chk1: redo, chk2: redo,
+        btn1: function (d) { xl = false; redo(d); },
+        btn2: function (d) { xl = true; redo(d); },
+        description: { name: "Comments by Page", first_tab: "txt1", elements: [{ type: "view", elements: [
+            { type: "view", align_children: "align_row", elements: [
+                { type: "button", item_id: "btn1", name: "Reading view" },
+                { type: "button", item_id: "btn2", name: "Excel view" },
+                { type: "check_box", item_id: "chk1", name: "Stamps only" },
+                { type: "check_box", item_id: "chk2", name: "Hidden only" }] },
+            { type: "edit_text", item_id: "txt1", multiline: true, font: "palette", width: 600, height: 500 },
+            { type: "ok" }] }] }
+    };
+    while (app.execDialog(dlg) == "redo");
+}},
+
+{ name: "sumCommentsByDate", group: "commentsexploded", run: function () {
+    this.syncAnnotScan();
+    var A = this.getAnnots() || [];
+    if (!A.length) return app.alert("No comments found.", 3);
+    var xl = false, stamps = false, hid = false;
+    function clean(v) { return String(v == null ? "" : v).replace(/\s+/g, " ").replace(/^ | $/g, "") || "(none)"; }
+    function cmp(p, q) { return p < q ? -1 : p > q ? 1 : 0; }
+    function day(a) {   // use a.creationDate first if you want the created date
+        var d = a.modDate || a.creationDate;
+        return d ? util.printd("yyyy-mm-dd", d) : "(none)";
+    }
+    function build() {
+        var rows = [], last = "";
+        var L = A.filter(function (a) {
+            return (!stamps || a.type == "Stamp") && (!hid || a.hidden || a.noView);
+        }).sort(function (x, y) {
+            return cmp(day(x), day(y)) || cmp(clean(x.author), clean(y.author)) || x.page - y.page;
+        });
+        L.forEach(function (a) {
+            var d = day(a), t = clean(a.contents), st = a.type == "Stamp";
+            if (!xl && t.length > 40) t = t.slice(0, 37) + "...";
+            var f = [clean(a.author), clean(a.subject), (xl ? "" : "p") + (a.page + 1), t];
+            if (xl) return rows.push([d].concat(f, a.type, st ? [clean(a.AP), clean(a.APCosObj)] : ["", ""]).join("\t"));
+            if (st) f.push(clean(a.AP), clean(a.APCosObj));
+            if (d != last) rows.push(last = d);
+            rows.push(f.join("_"));
+        });
+        return ["Total" + (xl ? "\t" : "_") + L.length, "", (hid ? "HIDDEN " : "") + (stamps ? "STAMPS" : "COMMENTS") + (xl ? " DATE\tAUTHOR\tSUBJECT\tPAGE\tCONTENTS\tTYPE\tAP\tAPCosObj" : " BY DATE")]
+            .concat(rows.length ? rows : ["(none)"]).join("\r");
+    }
+    function redo(d) {
+        var v = d.store();
+        stamps = v.chk1; hid = v.chk2;
+        d.end("redo");   // reopen so the text gets highlighted again
+    }
+    var dlg = {
+        initialize: function (d) { d.load({ chk1: stamps, chk2: hid, txt1: build() }); },
+        chk1: redo, chk2: redo,
+        btn1: function (d) { xl = false; redo(d); },
+        btn2: function (d) { xl = true; redo(d); },
+        description: { name: "Comments by Date", first_tab: "txt1", elements: [{ type: "view", elements: [
+            { type: "view", align_children: "align_row", elements: [
+                { type: "button", item_id: "btn1", name: "Reading view" },
+                { type: "button", item_id: "btn2", name: "Excel view" },
+                { type: "check_box", item_id: "chk1", name: "Stamps only" },
+                { type: "check_box", item_id: "chk2", name: "Hidden only" }] },
+            { type: "edit_text", item_id: "txt1", multiline: true, font: "palette", width: 600, height: 500 },
+            { type: "ok" }] }] }
+    };
+    while (app.execDialog(dlg) == "redo");
+}},
+
+
+{ name: "sumComments", group: "comments", run: function () {
+    var doc = this, TAB = "\t", NL = "\r", xl = false;
+    doc.syncAnnotScan();
+    var A = doc.getAnnots() || [];
+    if (!A.length) return app.alert("No comments found.", 3);
+
+    function clean(v) {                           // one line, trimmed, "(none)" if empty
+        v = String(v == null ? "" : v).replace(/\s+/g, " ").replace(/^ | $/g, "");
+        return v || "(none)";
+    }
+    function count(key, num, fold, list) {        // -> [[label, count], ...] sorted
+        var c = {}, r = [], k, v;
+        (list || A).forEach(function (a) {
+            v = clean(key(a)); k = "k:" + (fold ? v.toLowerCase() : v);
+            (c[k] = c[k] || [v, 0])[1]++;
+        });
+        for (k in c) r.push(c[k]);
+        return r.sort(num ? function (x, y) { return x[0] - y[0]; }
+                          : function (x, y) { return y[1] - x[1] || (x[0] < y[0] ? -1 : 1); });
+    }
+    function sec(title, rows, pre) {              // one section: "name_count" or "name<TAB>count"
+        return [title + (xl ? TAB + "COUNT" : "")].concat(rows.length ? rows.map(function (r) {
+            var t = String(r[0]);
+            return xl ? t + TAB + r[1] : (pre || "") + (t.length > 60 ? t.slice(0, 57) + "..." : t) + "_" + r[1];
+        }) : ["(none)"], [""]);
+    }
+    function au(a) { return a.author; }
+    function su(a) { return a.subject; }
+    function nn(f) { return A.filter(f).length; }
+    function matrix() {                           // author x subject
+        var as = count(au), cols = count(su).map(function (s) { return s[0]; }), m = {}, out;
+        function g(a, c) { return m[a + TAB + c] || 0; }
+        A.forEach(function (a) { var k = clean(a.author) + TAB + clean(a.subject); m[k] = (m[k] || 0) + 1; });
+        if (xl) return ["AUTHOR x SUBJECT" + TAB + cols.join(TAB) + TAB + "TOTAL"].concat(as.map(function (r) {
+            return r[0] + TAB + cols.map(function (c) { return g(r[0], c); }).join(TAB) + TAB + r[1];
+        }), [""]);
+        out = ["AUTHOR x SUBJECT"];
+        as.forEach(function (r) {
+            cols.filter(function (c) { return g(r[0], c); })
+                .sort(function (x, y) { return g(r[0], y) - g(r[0], x); })
+                .forEach(function (c) { out.push(r[0] + "_" + c + "_" + g(r[0], c)); });
+        });
+        return out.concat([""]);
+    }
+    function hidden(a) { return a.hidden || a.noView; }
+    var H = A.filter(hidden).sort(function (x, y) {   // hidden comments, sorted by author then page
+        var p = clean(x.author), q = clean(y.author);
+        return p < q ? -1 : p > q ? 1 : x.page - y.page;
+    });
+    function tbl(head, rows) { return [head].concat(rows.length ? rows : ["(none)"], [""]); }
+    function hidPage() {                          // hidden: author + page + count
+        var G = [];
+        H.forEach(function (a) {                  // H is sorted, so same author+page are next to each other
+            var n = clean(a.author), l = G[G.length - 1];
+            if (l && l[0] == n && l[1] == a.page + 1) l[2]++; else G.push([n, a.page + 1, 1]);
+        });
+        return tbl(xl ? "HIDDEN AUTHOR" + TAB + "PAGE" + TAB + "COUNT" : "HIDDEN BY AUTHOR/PAGE", G.map(function (g) {
+            return xl ? g.join(TAB) : g[0] + "_p" + g[1] + "_" + g[2];
+        }));
+    }
+    function hidList() {                          // hidden: one line per comment
+        return tbl(xl ? "HIDDEN AUTHOR" + TAB + "PAGE" + TAB + "SUBJECT" + TAB + "CONTENTS" : "HIDDEN LIST", H.map(function (a) {
+            var f = [clean(a.author), xl ? a.page + 1 : "p" + (a.page + 1), clean(a.subject), clean(a.contents)];
+            if (!xl && f[3].length > 40) f[3] = f[3].slice(0, 37) + "...";
+            return f.join(xl ? TAB : "_");
+        }));
+    }
+    function build(excel) {
+        xl = excel;
+        return ["Total" + (xl ? TAB : "_") + A.length, ""].concat(
+            sec("SUBJECT", count(su)),
+            matrix(),
+            sec("FLAGS", [["Hidden",       nn(hidden)],
+                          ["Non-printing", nn(function (a) { return !a.print; })],
+                          ["Locked",       nn(function (a) { return a.lock; })],
+                          ["Empty text",   nn(function (a) { return clean(a.contents) == "(none)"; })]]),
+            sec("SAME CONTENTS (2+)", count(function (a) { return a.contents; }, 0, 1)
+                .filter(function (r) { return r[1] > 1 && r[0] != "(none)"; })),
+            sec("AUTHOR",  count(au)),
+            sec("TYPE",    count(function (a) { return a.type; })),
+            hidPage(),
+            sec("PAGE",    count(function (a) { return a.page + 1; }, 1), "p"),
+            hidList()
+        ).join(NL).replace(/\s+$/, "");
+    }
+
+    var text = { read: build(false), xls: build(true) };
+    app.execDialog({
+        initialize: function (d) { d.load({ txt1: text.read }); },
+        btn1: function (d) { d.load({ txt1: text.read }); },
+        btn2: function (d) { d.load({ txt1: text.xls }); },
+        description: { name: "Summary", elements: [{ type: "view", elements: [
+            { type: "view", align_children: "align_row", elements: [
+                { type: "button", item_id: "btn1", name: "Reading view" },
+                { type: "button", item_id: "btn2", name: "Excel view" }
+            ]},
+            { type: "edit_text", item_id: "txt1", multiline: true, readonly: true, font: "palette", width: 600, height: 500 },
+            { type: "ok" }
+        ] }] }
+    });
+}},
+
+
+
+
+{ name: "hidComments", group: "comments", run: function () {
+    this.syncAnnotScan();
+    var t = (this.getAnnots() || []).filter(function (a) {
+        return a.hidden || a.noView;
+    }).map(function (a) {
+        return a.author + "_" + (a.page + 1) + "_" + String(a.contents).replace(/[\r\n]+/g, " ");
+    }).join("\r");
+    t && app.execDialog({
+        initialize: function (d) { d.load({ txt1: t }); },
+        description: { name: "Hidden comments", elements: [{ type: "view", elements: [
+            { type: "edit_text", item_id: "txt1", multiline: true, readonly: true, font: "palette", width: 600, height: 400 },
+            { type: "ok" }
+        ] }] }
+    });
+}},
+
+
+
+{ name: "destroyMagenta", group: "destroy", run: function () {
+    this.syncAnnotScan();
+    var a = this.getAnnots() || [];
+    for (var i = 0; i < a.length; i++) {
+        var p = a[i];
+        if (p.type == "Square" &&
+            p.author == "U355691" &&
+            p.subject == "magenta" &&
+            color.equal(p.strokeColor, ["RGB", 1, 0, 1]) &&
+            color.equal(p.fillColor, ["RGB", 1, 0, 1]) &&
+            p.opacity == 0.30499267578125 &&
+            p.width == 0 &&
+            p.borderEffectStyle == "S")
+            p.destroy();
+    }
+}},
+
+
+{ name: "destroybySubject", group: "destroy", run: function () {
+  var s = app.response("Subject of annotations to destroy:"), n = 0;
+  this.syncAnnotScan();
+  s && (this.getAnnots() || []).forEach(function (a) {
+    if (a.subject == s) { a.destroy(); n++; }
+  });
+  s && app.alert(n + " destroyed.", 3);
+}},
+
+
+{ name: "destroybyAuthor", group: "destroy", run: function () {
+  var s = app.response("Author of annotations to destroy:"), n = 0;
+  this.syncAnnotScan();
+  s && (this.getAnnots() || []).forEach(function (a) {
+    if (a.author == s) { a.destroy(); n++; }
+  });
+  s && app.alert(n + " destroyed.", 3);
+}},
+
+{ name: "destroyAllAnnots", group: "destroy", run: function () {
+    var annots = this.getAnnots() || [];
+    for (var i = 0; i < annots.length; i++)
+        annots[i].destroy();
+}},
+
+
+
+
+
+{ name: "flattenbyAuthor", group: "flatten", run: function () {
+  var author = app.response("Flatten comments by which author?", "Flatten by Author", "flatten");
+  if (!author) return;   // cancelled or empty
+  var keep = [];
+  this.syncAnnotScan();
+  (this.getAnnots() || []).forEach(function (a) {
+    if (a.author != author && a.print) { keep.push([a, a.modDate]); a.print = false; }
+  });
+  this.flattenPages({ nNonPrint: 1 });
+  keep.forEach(function (k) { k[0].print = true; k[0].modDate = k[1]; });
+}},
+
+
+{ name: "flattenbySubject", group: "flatten", run: function () {
+  var subject = app.response("Flatten comments by which subject?", "Flatten by Subject", "flatten");
+  if (!subject) return;   // cancelled or empty
+  var keep = [];
+  this.syncAnnotScan();
+  (this.getAnnots() || []).forEach(function (a) {
+    if (a.subject != subject && a.print) { keep.push([a, a.modDate]); a.print = false; }
+  });
+  this.flattenPages({ nNonPrint: 1 });
+  keep.forEach(function (k) { k[0].print = true; k[0].modDate = k[1]; });
+}},
+
+
+
+{ name: "flattenbyselAnnots", group: "flatten", run: function () {
+  var sel = this.selectedAnnots, author = "flatten_" + Date.now(), keep = [];
+  if (!sel || !sel.length) return;   // nothing selected
+  sel.forEach(function (a) { a.author = author; a.print = true; });
+  this.syncAnnotScan();
+  (this.getAnnots() || []).forEach(function (a) {
+    if (a.author != author && a.print) { keep.push([a, a.modDate]); a.print = false; }
+  });
+  this.flattenPages({ nNonPrint: 1 });
+  keep.forEach(function (k) { k[0].print = true; k[0].modDate = k[1]; });
+}},
+
+
+{ name: "flattenbyPages", group: "flatten", run: function () {
+  var s = app.response("Flatten which pages? (e.g. 1,3,5-7 or all)", "Flatten by Pages"), n = this.numPages;
+  if (!s) return;
+  if (/all/i.test(s)) s = "1-" + n;
+  s.split(",").forEach(function (p) {
+    var r = p.split("-");
+    for (var i = Math.max(1, +r[0]); i <= Math.min(n, +r[r.length - 1]); i++) this.flattenPages({ nStart: i - 1, nNonPrint: 1 });
+  }, this);
+}},
+
+{ name: "setModDate", group: "date", run: function () {
+  var sel = this.selectedAnnots, fmt = "yyyy-mm-dd HH:MM:ss";
+  if (!sel || !sel.length) return;   // nothing selected
+  var s = app.response("New modDate (" + fmt + ") for " + sel.length + " selected comment(s):",
+                       "Set modDate", util.printd(fmt, sel[0].modDate || new Date()));
+  if (!s) return;                    // cancelled
+  var d = util.scand(fmt, s);
+  if (!d) { app.alert("Couldn't parse that date. Use: " + fmt); return; }
+  sel.forEach(function (a) { a.modDate = d; });
+}},
+
+{ name: "setModDate2", group: "date", run: function () {
+  var sel = this.selectedAnnots;
+  if (!sel || !sel.length) return;   // nothing selected
+  var s = app.response("New modDate for " + sel.length + " selected comment(s):",
+                       "Set modDate", String(sel[0].modDate || new Date()));
+  if (!s) return;                    // cancelled
+  var d = new Date(s);
+  if (isNaN(d.getTime())) { app.alert("Couldn't parse that date."); return; }
+  sel.forEach(function (a) { a.modDate = d; });
+}},
+
+{ name: "copyDate", group: "date", run: function () {
+    var s = selectedAnnots[0];
+    if (!s) return app.alert("Select an annotation first.");
+    global.copiedDate = new Date((s.modDate || new Date()).getTime());
+}},
+
+{ name: "pasteDate", group: "date", run: function () {
+    var d = global.copiedDate;
+    if (!d) return app.alert("Copy a date first.");
+    var list = Array.prototype.slice.call(selectedAnnots);
+    for (var i = 0; i < list.length; i++) try { list[i].modDate = new Date(d.getTime()); } catch (e) {}
+}},
+
+{ name: "delPages", group: "pages", run: function () {
+    var d = {}, s = app.response("Pages to delete:");
+    s && s.split(",").forEach(function (p) {
+        var r = p.split("-");
+        for (var i = +r[0]; i <= +r[r.length - 1]; i++) d[i] = 1;
+    });
+    for (var i = this.numPages; i > 0; i--)
+        if (d[i]) { var e = i; while (d[i - 1]) i--; this.deletePages(i - 1, e - 1); }
+}},
+
+
+{ name: "extPages", group: "pages", run: function () {
+    var d = {}, s = app.response("Pages to extract:");
+    if (!s) return;
+    s.split(",").forEach(function (p) {
+        var r = p.split("-");
+        for (var i = +r[0]; i <= +r[r.length - 1]; i++) d[i] = 1;
+    });
+    var n = this.extractPages(0, this.numPages - 1);
+    for (var i = n.numPages; i > 0; i--)
+        if (!d[i]) { var e = i; while (i > 1 && !d[i - 1]) i--; n.deletePages(i - 1, e - 1); }
+}},
+
+
+{ name: "movPages", group: "pages", run: function () {
+    var s = app.response("Pages to move (5-6,B3 = before 3, 5-6,A3 = after 3):");
+    if (!s) return;
+    var t = s.split(","), x = t.pop(), T = +x.slice(1), d = {}, c = [], i, j, k;
+    t.forEach(function (p) {
+        var r = p.split("-");
+        for (var i = +r[0]; i <= +r[r.length - 1]; i++) d[i] = 1;
+    });
+    for (i = 1; i <= this.numPages; i++) c.push(i);
+    var o = c.filter(function (p) { return !d[p]; }),
+        m = c.filter(function (p) { return d[p]; });
+    j = o.indexOf(T);
+    if (j < 0) return;
+    o.splice.apply(o, [j + /^a/i.test(x), 0].concat(m));
+    for (k = 0; k < o.length; k++) {
+        j = c.indexOf(o[k]);
+        j > k && this.movePage(j, k - 1);
+        c.splice(k, 0, c.splice(j, 1)[0]);
+    }
+}},
+
+
+
+{ name: "clrAnnots", run: function () {
+    this.syncAnnotScan();
+    (this.getAnnots() || []).forEach(function (a) { a.contents = ""; });
+}},
+
+{ name: "authFromContents", run: function () {
+    this.syncAnnotScan();
+    (this.getAnnots() || []).forEach(function (a) { a.author = a.contents; });
+}},
+
+
+];
+var menu = [], groups = {};
+actions.forEach(function (a) {
+    if (a.name === "-") { menu.push("-"); return; }
+    if (!a.group) { menu.push(a.name); return; }
+    if (!groups[a.group]) {
+        groups[a.group] = [a.group];   // first element = submenu title
+        menu.push(groups[a.group]);
+    }
+    groups[a.group].push(a.name);
+});
+var choice = app.popUpMenu.apply(app, menu);
+if (choice !== null) {
+    for (var j = 0; j < actions.length; j++) {
+        if (actions[j].name === choice) {
+            actions[j].run.call(this);
+            break;
+        }
+    }
+}
