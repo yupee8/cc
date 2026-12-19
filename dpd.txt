@@ -2,21 +2,41 @@
 """PDF Diff: drop two PDFs, line them up page by page, export a diff PDF.
 
 The comparison follows vslavik/diff-pdf (GPL-2.0-or-later); so does this file.
+Pages are rendered by Poppler's pdftocairo, the same renderer diff-pdf uses.
 
 Install:  pip install pymupdf pillow numpy tkinterdnd2
+Poppler:  Windows  download the zip from https://github.com/oschwartz10612/poppler-windows/releases
+                   and unzip it next to this script (a folder whose name starts with "poppler"),
+                   or click the engine button in the status bar and pick the unzipped folder.
+          macOS    brew install poppler
+          Linux    sudo apt install poppler-utils
 Run:      python pdf_diff_tk.py            (optionally: python pdf_diff_tk.py a.pdf b.pdf)
+Without Poppler it falls back to MuPDF, which draws slightly differently from diff-pdf.
 """
-VERSION = "1.0.0"
-# Bump VERSION on every change and add a line below.
-#   1.0.0  First Tkinter version: drag and drop or browse, dark UI,
-#          per-page shift of either PDF, diff PDF export.
+VERSION = "v1.2"
+# Bump VERSION on every change and add a line here (newest last).
+#   v1.0  First Tkinter version: drag and drop or browse, dark UI, per-page shift of either PDF,
+#         diff PDF export.
+#   v1.1  Render with Poppler's pdftocairo (diff-pdf's own renderer), MuPDF only as fallback.
+#         Shifts in pixels at the chosen resolution, one resolution for view and export,
+#         pages render in the background.
+#   v1.2  Scaling of either PDF (width and height, optionally linked), per page, re-rendered sharp.
+#         Drag modes in the toolbar: pan, shift, scale (hold Shift to shift, Ctrl to scale).
+#         More compact side panel.
 
+import atexit
+import json
+import math
 import os
 import queue
+import shutil
+import subprocess
 import sys
+import tempfile
 import threading
 import tkinter as tk
 import tkinter.font as tkfont
+from concurrent.futures import ThreadPoolExecutor
 from tkinter import filedialog, ttk
 from urllib.parse import unquote
 
@@ -35,43 +55,140 @@ try:
 except ImportError:
     DND_FILES = TkinterDnD = None
 
-PREVIEW_DPI = 150
-STEPS = ("0.25", "1", "5", "20")      # shift step, in PDF points
-EXPORT_DPIS = ("150", "200", "300", "400")
+DPIS = ("100", "150", "200", "300", "400", "600")   # 300 is diff-pdf's default
+STEPS = ("1", "5", "20", "100")                      # shift step, in pixels
+SCALE_STEPS = ("0.1", "0.5", "1", "5")               # scale step, in percentage points
+SCALE_MIN, SCALE_MAX = 0.2, 5.0                      # allowed scale factor (20% to 500%)
+EXE = "pdftocairo.exe" if sys.platform == "win32" else "pdftocairo"
+NO_WINDOW = {"creationflags": 0x08000000} if sys.platform == "win32" else {}
+CONFIG = os.path.join(os.path.expanduser("~"), ".pdf_diff_tk.json")
+PENDING = object()
 PAD = 16
 C = dict(bg="#0f0f10", canvas="#0a0a0b", surface="#17181a", raised="#222428",
          hover="#2e3136", line="#2b2d31", text="#e4e6ea", muted="#868b95",
          accent="#7aa2f7", accent_hi="#9bb9f9", bad="#f7768e")
 
 
+# ------------------------------------------------------------------- engines
+
+def search_for_exe(base, depth=4):
+    for root, subdirs, files in os.walk(base):
+        if EXE in files:
+            return os.path.join(root, EXE)
+        if root[len(base):].count(os.sep) >= depth:
+            subdirs[:] = []
+    return None
+
+
+def find_poppler(extra=None):
+    """Full path of pdftocairo, or None. Looks in the folder given, the saved folder,
+    POPPLER_PATH, PATH, and folders named poppler* next to this script."""
+    bases = [extra, os.environ.get("POPPLER_PATH")]
+    try:
+        with open(CONFIG) as f:
+            bases.insert(1, json.load(f).get("poppler_dir"))
+    except (OSError, ValueError):
+        pass
+    for base in bases:
+        if base and os.path.isdir(base) and search_for_exe(base):
+            return search_for_exe(base)
+    if shutil.which(EXE):
+        return shutil.which(EXE)
+    here = os.path.dirname(os.path.abspath(__file__))
+    for name in sorted(os.listdir(here)):
+        if name.lower().startswith("poppler") and os.path.isdir(os.path.join(here, name)):
+            found = search_for_exe(os.path.join(here, name))
+            if found:
+                return found
+    return None
+
+
+def needs_ascii_path(path):
+    """Poppler for Windows can choke on non-ASCII file names; those files get an ASCII copy."""
+    return sys.platform == "win32" and not path.isascii()
+
+
+def render_poppler(exe, path, page, dpi, size_pts, scale=(1.0, 1.0)):
+    """pdftocairo gives the same pixels as diff-pdf, but rounds the image size up; cut it back."""
+    tmp = tempfile.mkdtemp(prefix="pdfdiff_")
+    try:
+        if needs_ascii_path(path):
+            cwd, src = os.path.dirname(path), os.path.basename(path)
+            out = f"out_{os.path.basename(tmp)}"
+        else:
+            cwd, src, out = tmp, path, "out"
+        rx, ry = dpi * scale[0], dpi * scale[1]
+        res = ["-r", str(dpi)] if scale == (1.0, 1.0) else ["-rx", f"{rx:.4f}", "-ry", f"{ry:.4f}"]
+        r = subprocess.run([exe, "-png", "-singlefile", *res, "-f", str(page + 1),
+                            "-l", str(page + 1), src, out], cwd=cwd, capture_output=True, **NO_WINDOW)
+        png = os.path.join(cwd, out + ".png")
+        if r.returncode:
+            raise RuntimeError(r.stderr.decode(errors="replace").strip() or "pdftocairo failed")
+        with Image.open(png) as im:
+            arr = np.array(im.convert("RGB"))
+        if needs_ascii_path(path):
+            os.remove(png)
+        w, h = int(rx * size_pts[0] / 72.0), int(ry * size_pts[1] / 72.0)
+        if 0 < arr.shape[1] - w <= 2:
+            arr = arr[:, :w]
+        if 0 < arr.shape[0] - h <= 2:
+            arr = arr[:h]
+        return arr
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def render_mupdf(path, page, dpi, scale=(1.0, 1.0)):
+    with fitz.open(path) as doc:
+        z = dpi / 72
+        pix = doc[page].get_pixmap(matrix=fitz.Matrix(z * scale[0], z * scale[1]), colorspace=fitz.csRGB, alpha=False)
+        return np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, 3).copy()
+
+
+def render_page(exe, path, page, dpi, size_pts, scale=(1.0, 1.0)):
+    """Page as an (h, w, 3) uint8 array, scaled by scale = (x, y) from its top-left corner.
+    Poppler when exe is given, otherwise MuPDF."""
+    scale = (float(scale[0]), float(scale[1]))
+    return render_poppler(exe, path, page, dpi, size_pts, scale) if exe else render_mupdf(path, page, dpi, scale)
+
+
+def stretch(arr, scale):
+    """Quick, soft stand-in for a scaled render (used while the sharp one is being drawn)."""
+    h, w = arr.shape[:2]
+    size = (max(1, round(w * scale[0])), max(1, round(h * scale[1])))
+    return np.asarray(Image.fromarray(arr).resize(size, Image.BILINEAR))
+
+
+def pct(factor):
+    """Scale factor as a percentage with up to 3 decimals: 1.05263 -> '105.263', 1.0 -> '100'."""
+    return f"{factor * 100:.3f}".rstrip("0").rstrip(".")
+
+
+def page_size(doc, index):
+    r = doc[index].rect
+    return r.width, r.height
+
+
 # ---------------------------------------------------------------- comparison
 
-def render(doc, index, dpi, shift=(0.0, 0.0)):
-    """Page at dpi, moved by shift (points, can be fractional, so alignment is exact at any dpi).
-    Returns (array, x, y): an (h, w, 3) uint8 image and its top-left corner in px; None if no such page."""
-    if index >= doc.page_count:
-        return None
-    z = dpi / 72
-    matrix = fitz.Matrix(z, 0, 0, z, shift[0] * z, shift[1] * z)
-    pix = doc[index].get_pixmap(matrix=matrix, colorspace=fitz.csRGB, alpha=False)
-    return np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, 3).copy(), pix.x, pix.y
+def compose(a, b, dx=0, dy=0):
+    """Put page images a and b on white canvases of the same size, b shifted by (dx, dy) px.
+    Returns canvas_a, canvas_b and the canvas origin relative to a's top-left corner."""
+    rects = []
+    if a is not None:
+        rects.append((0, 0, a.shape[1], a.shape[0]))
+    if b is not None:
+        rects.append((dx, dy, b.shape[1], b.shape[0]))
+    x0, y0 = min(r[0] for r in rects), min(r[1] for r in rects)
+    w = max(r[0] + r[2] for r in rects) - x0
+    h = max(r[1] + r[3] for r in rects) - y0
 
-
-def compose(a, b):
-    """Put two rendered pages on white canvases of the same size.
-    Returns canvas_a, canvas_b and the canvas origin in the pages' coordinates."""
-    placed = [p for p in (a, b) if p is not None]
-    x0, y0 = min(p[1] for p in placed), min(p[2] for p in placed)
-    w = max(p[1] + p[0].shape[1] for p in placed) - x0
-    h = max(p[2] + p[0].shape[0] for p in placed) - y0
-
-    def place(p):
+    def place(img, x, y):
         canvas = np.full((h, w, 3), 255, np.uint8)
-        if p is not None:
-            img, x, y = p
+        if img is not None:
             canvas[y - y0:y - y0 + img.shape[0], x - x0:x - x0 + img.shape[1]] = img
         return canvas
-    return place(a), place(b), x0, y0
+    return place(a, 0, 0), place(b, dx, dy), x0, y0
 
 
 def diff_image(ca, cb):
@@ -82,15 +199,17 @@ def diff_image(ca, cb):
     return out
 
 
-def export_pdf(path_a, path_b, offsets, dpi, only_changed, out_path, report):
-    """Worker for the export button; offsets are per page (dx, dy) in points, B relative to A."""
+def export_pdf(exe, render_a, render_b, path_a, path_b, offsets, scales, dpi, only_changed, out_path, report):
+    """Worker for the export button. Per page: offset (dx, dy) in pixels at dpi, B relative to A,
+    and scales ((ax, ay), (bx, by))."""
     try:
         a, b, out = fitz.open(path_a), fitz.open(path_b), fitz.open()
         total, changed = max(a.page_count, b.page_count), 0
         for i in range(total):
             report(("progress", i, total))
-            ia, ib = render(a, i, dpi), render(b, i, dpi, offsets[i])
-            ca, cb, _, _ = compose(ia, ib)
+            ia = render_page(exe, render_a, i, dpi, page_size(a, i), scales[i][0]) if i < a.page_count else None
+            ib = render_page(exe, render_b, i, dpi, page_size(b, i), scales[i][1]) if i < b.page_count else None
+            ca, cb, _, _ = compose(ia, ib, *offsets[i])
             differs = ia is None or ib is None or bool((ca != cb).any())
             changed += differs
             if not differs and only_changed:
@@ -208,8 +327,17 @@ class App:
     def __init__(self, root, dnd):
         self.root, self.dnd = root, dnd
         self.docs, self.paths = [None, None], [None, None]
-        self.cache = [{}, {}]
-        self.offsets = []             # per page [dx, dy] in points: B relative to A
+        self.render_paths = [None, None]
+        self.cache, self.jobs, self.failed = {}, {}, {}
+        self.pool = ThreadPoolExecutor(max_workers=2)
+        self.work = tempfile.mkdtemp(prefix="pdfdiff_")
+        atexit.register(shutil.rmtree, self.work, True)
+        self.exe = find_poppler()
+        self.offsets = []             # per page [dx, dy] in pixels at the chosen dpi: B relative to A
+        self.scales = []              # per page [[ax, ay], [bx, by]]: scale factors, 1.0 = original size
+        self.entries = {}
+        self.geom = None              # where the page sits on the canvas (for mouse scaling)
+        self.allow_exact, self._exact_timer, self.approx = True, None, False
         self.page = 0
         self.fit, self.zoom, self.eff = True, 1.0, 1.0
         self.photo = None
@@ -219,16 +347,23 @@ class App:
         self.view = tk.StringVar(value="diff")
         self.move = tk.StringVar(value="B")
         self.step = tk.StringVar(value="1")
-        self.dpi = tk.StringVar(value="200")
+        self.dpi = tk.StringVar(value="300")
+        self.cur_dpi = 300
         self.only_changed = tk.BooleanVar(value=False)
         self.x_var, self.y_var = tk.StringVar(), tk.StringVar()
+        self.sx_var, self.sy_var = tk.StringVar(), tk.StringVar()
+        self.sstep = tk.StringVar(value="0.5")
+        self.link = tk.BooleanVar(value=True)
+        self.drag_mode = tk.StringVar(value="pan")
 
         root.title(f"PDF Diff {VERSION}")
-        root.geometry("1200x790")
-        root.minsize(940, 620)
+        root.geometry("1240x800")
+        root.minsize(1060, 660)
         apply_dark_theme(root)
         self.build()
+        self.set_engine(self.exe)
         self.bind_keys()
+        root.protocol("WM_DELETE_WINDOW", self.close)
         self.update_controls()
         self.refresh()
         for i, path in enumerate(sys.argv[1:3]):
@@ -256,12 +391,18 @@ class App:
         self.prev_btn.pack(side="left")
         self.page_lbl.pack(side="left", padx=4)
         self.next_btn.pack(side="left")
-        self.seg(bar, self.view, (("Diff", "diff"), ("A", "a"), ("B", "b")), self.refresh).pack(side="left", padx=24)
+        self.seg(bar, self.view, (("Diff", "diff"), ("A", "a"), ("B", "b")), self.refresh).pack(side="left", padx=(24, 0))
+        ttk.Label(bar, text="Drag", style="Muted.TLabel").pack(side="left", padx=(24, 8))
+        self.seg(bar, self.drag_mode, (("Pan", "pan"), ("Shift", "shift"), ("Scale", "scale")), None).pack(side="left")
         ttk.Button(bar, text="Fit", takefocus=False, command=self.zoom_fit).pack(side="right")
         ttk.Button(bar, text="+", width=3, takefocus=False, command=lambda: self.zoom_by(1.25)).pack(side="right", padx=4)
         self.zoom_lbl = ttk.Label(bar, text="100%", width=6, anchor="center")
         self.zoom_lbl.pack(side="right")
         ttk.Button(bar, text="−", width=3, takefocus=False, command=lambda: self.zoom_by(0.8)).pack(side="right", padx=4)
+        dpi_box = ttk.Combobox(bar, textvariable=self.dpi, values=DPIS, width=5, state="readonly", justify="right")
+        dpi_box.pack(side="right", padx=(0, 28))
+        dpi_box.bind("<<ComboboxSelected>>", self.dpi_changed)
+        ttk.Label(bar, text="dpi", style="Muted.TLabel").pack(side="right", padx=(0, 6))
 
         main = ttk.Frame(root)
         main.grid(row=2, column=0, sticky="nswe")
@@ -280,7 +421,9 @@ class App:
         status.grid(row=3, column=0, sticky="we")
         self.status = ttk.Label(status, style="Muted.TLabel")
         self.status.pack(side="left")
-        ttk.Label(status, text=f"v{VERSION}", style="Muted.TLabel").pack(side="right")
+        ttk.Label(status, text=VERSION, style="Muted.TLabel").pack(side="right")
+        self.engine_btn = ttk.Button(status, takefocus=False, command=self.pick_poppler, padding=(8, 2))
+        self.engine_btn.pack(side="right", padx=14)
 
         c = self.canvas
         c.bind("<Configure>", lambda e: self.fit and self.refresh())
@@ -301,52 +444,72 @@ class App:
             self.zones[0].meta.configure(text="or click to browse (pip install tkinterdnd2 for drag and drop)")
 
     def build_panel(self, parent):
-        p = ttk.Frame(parent, padding=(16, 4, 16, 14), width=236)
+        p = ttk.Frame(parent, padding=(16, 4, 16, 14), width=256)
         p.grid_propagate(False)
         p.columnconfigure(0, weight=1)
-        ttk.Label(p, text="SHIFT", style="Section.TLabel").grid(row=0, column=0, sticky="w", pady=(2, 8))
-        mv = ttk.Frame(p)
-        mv.grid(row=1, column=0, sticky="we")
-        ttk.Label(mv, text="Move", style="Muted.TLabel").pack(side="left", padx=(0, 10))
-        self.seg(mv, self.move, (("A", "A"), ("B", "B")), self.update_controls).pack(side="left")
+        rows = iter(range(60))
 
-        xy = ttk.Frame(p)
-        xy.grid(row=2, column=0, sticky="we", pady=12)
-        for i, (name, var) in enumerate((("X", self.x_var), ("Y", self.y_var))):
-            ttk.Label(xy, text=name, style="Muted.TLabel").grid(row=i, column=0, pady=3)
-            e = ttk.Entry(xy, textvariable=var, width=8, justify="right")
-            e.grid(row=i, column=1, padx=8, pady=3)
-            e.bind("<Return>", self.commit_entry)
-            e.bind("<FocusOut>", self.commit_entry)
-            ttk.Label(xy, text="pt", style="Muted.TLabel").grid(row=i, column=2)
+        def header(text, var=None, items=(), command=None, pady=(14, 8)):
+            f = ttk.Frame(p)
+            f.grid(row=next(rows), column=0, sticky="we", pady=pady)
+            ttk.Label(f, text=text, style="Section.TLabel").pack(side="left")
+            if var is not None:
+                self.seg(f, var, items, command).pack(side="right")
 
-        pad = ttk.Frame(p)
-        pad.grid(row=3, column=0, pady=(0, 10))
-        for text, r, c, d in (("↑", 0, 1, (0, -1)), ("←", 1, 0, (-1, 0)), ("↓", 1, 1, (0, 1)), ("→", 1, 2, (1, 0))):
-            ttk.Button(pad, text=text, width=3, takefocus=False,
-                       command=lambda d=d: self.nudge(*d)).grid(row=r, column=c, padx=2, pady=2)
+        def entries(a, b, unit, commit):
+            f = ttk.Frame(p)
+            f.grid(row=next(rows), column=0, sticky="we")
+            for i, (label, key) in enumerate((a, b)):
+                ttk.Label(f, text=label, style="Muted.TLabel").pack(side="left", padx=(0 if i == 0 else 8, 4))
+                e = ttk.Entry(f, textvariable=getattr(self, key + "_var"), width=7, justify="right")
+                e.pack(side="left")
+                e.bind("<Return>", lambda ev, i=i: commit(i))
+                e.bind("<FocusOut>", lambda ev, i=i: commit(i))
+                self.entries[key] = e
+            ttk.Label(f, text=unit, style="Muted.TLabel").pack(side="left", padx=4)
 
-        st = ttk.Frame(p)
-        st.grid(row=4, column=0, sticky="we")
-        ttk.Label(st, text="Step", style="Muted.TLabel").pack(side="left", padx=(0, 10))
-        self.seg(st, self.step, tuple((s, s) for s in STEPS), None).pack(side="left")
+        def buttons(items, pady=(8, 0)):
+            f = ttk.Frame(p)
+            f.grid(row=next(rows), column=0, sticky="we", pady=pady)
+            for i, (text, command) in enumerate(items):
+                f.columnconfigure(i, weight=1, uniform="b")
+                ttk.Button(f, text=text, takefocus=False, command=command, width=3 if len(text) < 3 else None
+                           ).grid(row=0, column=i, sticky="we", padx=(0 if i == 0 else 3, 0))
 
-        ttk.Button(p, text="Reset this page", takefocus=False, command=self.reset_page).grid(row=5, column=0, sticky="we", pady=(16, 4))
-        ttk.Button(p, text="Apply to all pages", takefocus=False, command=self.apply_all).grid(row=6, column=0, sticky="we")
-        ttk.Label(p, style="Muted.TLabel", justify="left", wraplength=200,
-                  text="Shift + drag on the page to move it.\nArrow keys nudge, PgUp / PgDn change page, Ctrl + wheel zooms.",
-                  ).grid(row=7, column=0, sticky="w", pady=(16, 0))
+        header("ADJUST", self.move, (("A", "A"), ("B", "B")), self.update_controls, pady=(2, 0))
+        header("SHIFT", self.step, tuple((x, x) for x in STEPS))
+        entries(("X", "x"), ("Y", "y"), "px", lambda i: self.commit_entry())
+        buttons([("←", lambda: self.nudge(-1, 0)), ("↑", lambda: self.nudge(0, -1)),
+                 ("↓", lambda: self.nudge(0, 1)), ("→", lambda: self.nudge(1, 0))])
+        header("SCALE", self.sstep, tuple((x, x) for x in SCALE_STEPS))
+        entries(("W", "sx"), ("H", "sy"), "%", self.commit_scale)
+        f = ttk.Frame(p)
+        f.grid(row=next(rows), column=0, sticky="we", pady=(8, 0))
+        for text, d in (("−", -1), ("+", 1)):
+            ttk.Button(f, text=text, width=3, takefocus=False, command=lambda d=d: self.scale_step(d)).pack(side="left", padx=(0, 3))
+        ttk.Checkbutton(f, text="Keep ratio", variable=self.link, takefocus=False,
+                        command=self.link_toggled).pack(side="left", padx=(10, 0))
 
-        p.rowconfigure(8, weight=1)
-        ttk.Label(p, text="EXPORT", style="Section.TLabel").grid(row=9, column=0, sticky="w", pady=(0, 8))
-        dp = ttk.Frame(p)
-        dp.grid(row=10, column=0, sticky="we")
-        ttk.Label(dp, text="Resolution", style="Muted.TLabel").pack(side="left")
-        ttk.Combobox(dp, textvariable=self.dpi, values=EXPORT_DPIS, width=5, state="readonly", justify="right").pack(side="right")
+        buttons([("Reset shift", self.reset_shift), ("Reset scale", self.reset_scale)], pady=(18, 4))
+        f = ttk.Frame(p)
+        f.grid(row=next(rows), column=0, sticky="we")
+        f.columnconfigure(0, weight=1)
+        ttk.Button(f, text="Apply to all pages", takefocus=False, command=self.apply_all).grid(row=0, column=0, sticky="we")
+        ttk.Label(p, style="Muted.TLabel", justify="left", wraplength=220,
+                  text="Hold Shift while dragging to move, Ctrl to scale (scaling pivots on the page's top-left corner). "
+                       "Arrow keys nudge, [ and ] scale."
+                  ).grid(row=next(rows), column=0, sticky="w", pady=(14, 0))
+
+        spacer = next(rows)
+        ttk.Frame(p).grid(row=spacer, column=0)
+        p.rowconfigure(spacer, weight=1)
+        header("EXPORT", pady=(0, 8))
+        ttk.Label(p, text="Same resolution, shifts and scales as shown.", style="Muted.TLabel",
+                  wraplength=220).grid(row=next(rows), column=0, sticky="w")
         ttk.Checkbutton(p, text="Only changed pages", variable=self.only_changed, takefocus=False
-                        ).grid(row=11, column=0, sticky="w", pady=10)
+                        ).grid(row=next(rows), column=0, sticky="w", pady=10)
         self.export_btn = ttk.Button(p, text="Export diff PDF", style="Accent.TButton", takefocus=False, command=self.export)
-        self.export_btn.grid(row=12, column=0, sticky="we")
+        self.export_btn.grid(row=next(rows), column=0, sticky="we")
         return p
 
     def seg(self, parent, var, items, command):
@@ -362,12 +525,20 @@ class App:
             r.bind(f"<{key}>", lambda e, d=d: self.key(lambda: self.nudge(*d, big=bool(e.state & 1))))
         r.bind("<Prior>", lambda e: self.key(lambda: self.goto(-1)))
         r.bind("<Next>", lambda e: self.key(lambda: self.goto(1)))
+        r.bind("<bracketleft>", lambda e: self.key(lambda: self.scale_step(-1)))
+        r.bind("<bracketright>", lambda e: self.key(lambda: self.scale_step(1)))
         r.bind("<Control-0>", lambda e: self.zoom_fit())
         r.bind("<Control-equal>", lambda e: self.zoom_by(1.25))
         r.bind("<Control-minus>", lambda e: self.zoom_by(0.8))
 
+    def focused(self):
+        try:
+            return self.root.focus_get()
+        except KeyError:          # Tk quirk while a combobox list is open
+            return None
+
     def key(self, action):
-        if not isinstance(self.root.focus_get(), (tk.Entry, ttk.Entry, ttk.Combobox)):
+        if not isinstance(self.focused(), (tk.Entry, ttk.Entry, ttk.Combobox)):
             action()
 
     # ---- loading
@@ -410,14 +581,20 @@ class App:
         if self.docs[which] is not None:
             self.docs[which].close()
         self.docs[which], self.paths[which] = doc, path
-        self.cache[which].clear()
+        rp = os.path.abspath(path)
+        if needs_ascii_path(rp):
+            rp = shutil.copyfile(rp, os.path.join(self.work, f"doc{which}_{len(os.listdir(self.work))}.pdf"))
+        self.render_paths[which] = rp
+        self.clear_renders()
         self.zones[which].show(name, f"{doc.page_count} page{'s' if doc.page_count != 1 else ''}")
         self.docs_changed()
 
     def swap(self):
-        for lst in (self.docs, self.paths, self.cache):
+        for lst in (self.docs, self.paths, self.render_paths):
             lst.reverse()
+        self.clear_renders()
         self.offsets = [[-dx, -dy] for dx, dy in self.offsets]
+        self.scales = [[sb, sa] for sa, sb in self.scales]
         names = [(z.name.cget("text"), z.meta.cget("text"), z.meta.cget("fg") == C["bad"]) for z in self.zones]
         for z, (n, m, bad) in zip(self.zones, reversed(names)):
             z.show(n, m, bad)
@@ -425,21 +602,106 @@ class App:
 
     def docs_changed(self):
         n = max((d.page_count for d in self.docs if d is not None), default=0)
-        self.offsets = [[0.0, 0.0] for _ in range(n)]     # a new file starts unshifted
+        self.offsets = [[0, 0] for _ in range(n)]     # a new file starts unshifted and unscaled
+        self.scales = [[[1.0, 1.0], [1.0, 1.0]] for _ in range(n)]
         self.page = min(self.page, max(n - 1, 0))
         self.refresh()
 
     # ---- rendering
-    def img(self, which, page, shift=(0.0, 0.0)):
+    def clear_renders(self):
+        for f in self.jobs.values():
+            f.cancel()
+        self.cache.clear(), self.jobs.clear(), self.failed.clear()
+
+    def request(self, key, which, page):
+        """Start rendering key = (which, page, dpi, scale, exe) in the background."""
+        if key in self.jobs:
+            return
+        if key[3] != (1.0, 1.0):      # an older scale of the same page is no longer wanted
+            for k in [k for k in self.jobs if k[:3] == key[:3] and k[3] != (1.0, 1.0)]:
+                self.jobs.pop(k).cancel()
+        self.jobs[key] = self.pool.submit(render_page, self.exe, self.render_paths[which], page, key[2],
+                                          page_size(self.docs[which], page), key[3])
+        self.root.after(40, self.poll)
+
+    def get(self, which, page):
+        """Rendered page: an array, None if the file has no such page, or PENDING while it renders.
+        A scaled page first shows as a soft stretch of the original render, then as the sharp one."""
         doc = self.docs[which]
-        if doc is None:
+        if doc is None or page >= doc.page_count:
             return None
-        cache, key = self.cache[which], (page, tuple(shift))
-        if key not in cache:
-            if len(cache) > 8:
-                cache.pop(next(iter(cache)))
-            cache[key] = render(doc, page, PREVIEW_DPI, shift)
-        return cache[key]
+        scale = tuple(self.scales[page][which])
+        key = (which, page, int(self.dpi.get()), scale, self.exe)
+        if key in self.failed:
+            raise RuntimeError(self.failed[key])
+        if key in self.cache:
+            return self.cache[key]
+        if scale == (1.0, 1.0):
+            self.request(key, which, page)
+            return PENDING
+        if self.allow_exact:
+            self.request(key, which, page)
+        native = key[:3] + ((1.0, 1.0), self.exe)
+        if native in self.cache:
+            self.approx = True
+            return stretch(self.cache[native], scale)
+        self.request(native, which, page)
+        return PENDING
+
+    def trim_cache(self, keep):
+        while sum(a.nbytes for a in self.cache.values()) > 400_000_000 and len(self.cache) > 3:
+            old = [k for k in self.cache if k != keep]
+            del self.cache[([k for k in old if k[3] != (1.0, 1.0)] or old)[0]]
+
+    def poll(self):
+        for key, fut in list(self.jobs.items()):
+            if fut.done():
+                del self.jobs[key]
+                if fut.cancelled():
+                    continue
+                try:
+                    self.cache[key] = fut.result()
+                    self.trim_cache(key)
+                except Exception as e:
+                    self.failed[key] = str(e)
+        if self.jobs:
+            self.root.after(40, self.poll)
+        else:
+            self.refresh()
+
+    def dpi_changed(self, _=None):
+        new = int(self.dpi.get())
+        if new != self.cur_dpi:
+            k = new / self.cur_dpi
+            self.offsets = [[round(x * k), round(y * k)] for x, y in self.offsets]
+            self.cur_dpi = new
+            self.clear_renders()
+            self.refresh()
+
+    def set_engine(self, exe):
+        self.exe = exe
+        self.engine_btn.configure(text="Engine: Poppler" if exe else "Engine: MuPDF  ·  set up Poppler")
+        self.clear_renders()
+        self.refresh()
+
+    def pick_poppler(self):
+        d = filedialog.askdirectory(title=f"Choose the Poppler folder (anywhere above {EXE})")
+        if not d:
+            return
+        exe = find_poppler(extra=d)
+        if exe is None:
+            self.status.configure(text=f"{EXE} not found in that folder")
+            return
+        try:
+            with open(CONFIG, "w") as f:
+                json.dump({"poppler_dir": os.path.dirname(exe)}, f)
+        except OSError:
+            pass
+        self.set_engine(exe)
+
+    def close(self):
+        self.pool.shutdown(wait=False, cancel_futures=True)
+        self.root.destroy()
 
     def refresh(self):
         if self._pending is None:
@@ -448,39 +710,71 @@ class App:
     def sign(self):
         return 1 if self.move.get() == "B" else -1
 
+    def adjust_note(self, p):
+        parts = []
+        dx, dy = self.offsets[p]
+        if dx or dy:
+            parts.append(f"B shifted {dx:+d}, {dy:+d} px")
+        for name, (sx, sy) in zip("AB", self.scales[p]):
+            if (sx, sy) != (1.0, 1.0):
+                parts.append(f"{name} scaled {pct(sx)}% × {pct(sy)}%")
+        return "  ·  ".join(parts)
+
     def draw(self):
         self._pending = None
         cv, p = self.canvas, self.page
-        cv.delete("all")
         self.update_controls()
         cw, ch = max(cv.winfo_width(), 1), max(cv.winfo_height(), 1)
         if self.docs == [None, None]:
-            cv.create_text(cw / 2, ch / 2, fill=C["muted"], text="Drop two PDFs on A and B, or click them to browse")
+            cv.delete("all")
+            hint = "" if self.exe else "\n\nPoppler not found, so pages are drawn with MuPDF.\nFor the same output as diff-pdf, set up Poppler (button at the bottom)."
+            cv.create_text(cw / 2, ch / 2, fill=C["muted"], justify="center",
+                           text="Drop two PDFs on A and B, or click them to browse" + hint)
             cv.configure(scrollregion=(0, 0, cw, ch))
             self.status.configure(text="Nothing loaded")
             return
+        self.approx = False
+        try:
+            a, b = self.get(0, p), self.get(1, p)
+        except RuntimeError as e:
+            cv.delete("all")
+            cv.create_text(cw / 2, ch / 2, fill=C["bad"], width=max(cw - 80, 100), text=f"Could not render this page:\n{e}")
+            self.status.configure(text="Rendering failed")
+            return
+        if a is PENDING or b is PENDING:
+            self.status.configure(text=f"Rendering page {p + 1}…")
+            return
+        cv.delete("all")
         both = None not in self.docs
-        shift = tuple(self.offsets[p]) if both else (0.0, 0.0)
-        a, b = self.img(0, p), self.img(1, p, shift)
+        dx, dy = self.offsets[p] if both else (0, 0)
+        pos = ((0, 0), (0, 0))                              # where A and B start, in canvas pixels
         if both:
-            ca, cb, x0, y0 = compose(a, b)
+            ca, cb, x0, y0 = compose(a, b, dx, dy)
             diff_px = int(np.count_nonzero((ca != cb).any(axis=2)))
             shown = {"diff": lambda: diff_image(ca, cb), "a": lambda: ca, "b": lambda: cb}[self.view.get()]()
-            fixed = a if self.move.get() == "B" else b       # the PDF that is not being moved stays put
-            fixed = fixed if fixed is not None else (a if a is not None else b)
-            ax, ay = fixed[1] - x0, fixed[2] - y0
+            keep_a = self.move.get() == "B"                  # the PDF that is not being adjusted stays put
+            if keep_a and a is None:
+                keep_a = False
+            elif not keep_a and b is None:
+                keep_a = True
+            pos = ((-x0, -y0), (dx - x0, dy - y0))
+            ax, ay = pos[0] if keep_a else pos[1]
             note = f"{diff_px:,} px differ" if diff_px else "identical here"
             if a is None or b is None:
                 note = f"only in {'B' if a is None else 'A'}"
-            if any(shift):
-                note += f"  ·  B shifted {shift[0]:+.2f}, {shift[1]:+.2f} pt"
         else:
-            only = a if a is not None else b
-            shown, ax, ay = only[0], 0, 0
+            shown, ax, ay = (a if a is not None else b), 0, 0
             note = "load a second PDF to compare"
+        adjust = self.adjust_note(p)
+        if adjust:
+            note += "  ·  " + adjust
+        if self.approx:
+            note += "  ·  sharpening…"
         h, w = shown.shape[:2]
-        base_w = max(i[0].shape[1] for i in (a, b) if i is not None)
-        base_h = max(i[0].shape[0] for i in (a, b) if i is not None)
+        sizes = [page_size(d, p) for d in self.docs if d is not None and p < d.page_count]
+        dpi = int(self.dpi.get())
+        base_w = max(1, int(dpi * max(sz[0] for sz in sizes) / 72))   # unscaled page size: keeps Fit steady
+        base_h = max(1, int(dpi * max(sz[1] for sz in sizes) / 72))
         if self.fit:
             self.eff = max(0.05, min(8.0, (cw - 2 * PAD) / base_w, (ch - 2 * PAD) / base_h))
         else:
@@ -497,6 +791,7 @@ class App:
         cv.create_image(left, top, anchor="nw", image=self.photo)
         cv.configure(scrollregion=(min(0, left - PAD), min(0, top - PAD),
                                    max(cw, left + size[0] + PAD), max(ch, top + size[1] + PAD)))
+        self.geom = dict(left=left, top=top, eff=z, pos=pos)
         self.zoom_lbl.configure(text=f"{z * 100:.0f}%")
         n = max(d.page_count for d in self.docs if d is not None)
         self.status.configure(text=f"Page {p + 1} of {n}  ·  {note}")
@@ -509,10 +804,13 @@ class App:
         ready = None not in self.docs and self.export_q is None
         self.export_btn.state(["!disabled" if ready else "disabled"])
         if self.offsets:
-            s = self.sign()
+            sg, which = self.sign(), self.which()
             x, y = self.offsets[self.page]
-            self.x_var.set(f"{s * x:.2f}")
-            self.y_var.set(f"{s * y:.2f}")
+            sx, sy = self.scales[self.page][which]
+            for key, var, value in (("x", self.x_var, str(sg * x)), ("y", self.y_var, str(sg * y)),
+                                    ("sx", self.sx_var, pct(sx)), ("sy", self.sy_var, pct(sy))):
+                if self.focused() is not self.entries[key]:
+                    var.set(value)
 
     # ---- navigation and zoom
     def goto(self, d):
@@ -538,50 +836,133 @@ class App:
         else:
             self.canvas.yview_scroll(-1 if up else 1, "units")
 
-    # ---- shifting
+    # ---- shifting and scaling
+    def which(self):
+        """0 for A, 1 for B: the PDF the shift and scale controls act on."""
+        return 0 if self.move.get() == "A" else 1
+
     def set_shift(self, x, y):
         if self.offsets:
-            self.offsets[self.page] = [round(x, 3), round(y, 3)]
+            self.offsets[self.page] = [round(x), round(y)]
             self.refresh()
 
     def nudge(self, ux, uy, big=False):
         if not self.offsets:
             return
-        step = float(self.step.get()) * (10 if big else 1) * self.sign()
+        step = int(self.step.get()) * (10 if big else 1) * self.sign()
         x, y = self.offsets[self.page]
         self.set_shift(x + ux * step, y + uy * step)
 
-    def commit_entry(self, _=None):
+    def commit_entry(self):
         try:
-            s = self.sign()
-            self.set_shift(s * float(self.x_var.get()), s * float(self.y_var.get()))
+            sg = self.sign()
+            self.set_shift(sg * float(self.x_var.get()), sg * float(self.y_var.get()))   # ints, but accept "12.0"
         except ValueError:
             self.update_controls()
 
-    def reset_page(self):
+    def set_scale(self, which, sx, sy):
+        if not self.scales:
+            return
+        sx, sy = (round(min(SCALE_MAX, max(SCALE_MIN, v)), 6) for v in (sx, sy))
+        if self.scales[self.page][which] != [sx, sy]:
+            self.scales[self.page][which] = [sx, sy]
+            self.scales_changed()
+
+    def scales_changed(self):
+        """Show a soft preview at once; start the sharp render once the changes pause."""
+        self.allow_exact = False
+        if self._exact_timer:
+            self.root.after_cancel(self._exact_timer)
+        self._exact_timer = self.root.after(250, self.enable_exact)
+        self.refresh()
+
+    def enable_exact(self):
+        self._exact_timer, self.allow_exact = None, True
+        self.refresh()
+
+    def commit_scale(self, axis):
+        if not self.scales:
+            return
+        sx, sy = self.scales[self.page][self.which()]
+        text = (self.sx_var.get() if axis == 0 else self.sy_var.get()).strip()
+        if text == pct(sx if axis == 0 else sy):      # untouched: don't round away extra decimals
+            return
+        try:
+            v = float(text) / 100
+        except ValueError:
+            self.update_controls()
+            return
+        sx, sy = (v, v if self.link.get() else sy) if axis == 0 else (v if self.link.get() else sx, v)
+        self.set_scale(self.which(), sx, sy)
+        self.update_controls()
+
+    def scale_step(self, direction):
+        if self.scales:
+            sx, sy = self.scales[self.page][self.which()]
+            d = float(self.sstep.get()) / 100 * direction
+            self.set_scale(self.which(), sx + d, sy + d)
+
+    def link_toggled(self):
+        if self.link.get() and self.scales:
+            sx, _ = self.scales[self.page][self.which()]
+            self.set_scale(self.which(), sx, sx)
+
+    def reset_shift(self):
         self.set_shift(0, 0)
+
+    def reset_scale(self):
+        self.set_scale(self.which(), 1.0, 1.0)
+        self.update_controls()
 
     def apply_all(self):
         if self.offsets:
             self.offsets = [list(self.offsets[self.page]) for _ in self.offsets]
-            self.refresh()
+            self.scales = [[list(v) for v in self.scales[self.page]] for _ in self.scales]
+            self.scales_changed()
 
+    # ---- mouse: pan, shift (Shift held) or scale (Ctrl held), or whatever the Drag switch says
     def on_press(self, e):
         self.canvas.focus_set()
-        if e.state & 0x1 and self.offsets and None not in self.docs:
-            self._drag = (e.x, e.y, list(self.offsets[self.page]))
-            self.canvas.configure(cursor="fleur")
-        else:
-            self._drag = None
-            self.canvas.scan_mark(e.x, e.y)
+        mode = "shift" if e.state & 0x1 else "scale" if e.state & 0x4 else self.drag_mode.get()
+        self._drag = None
+        if mode != "pan" and self.geom and self.offsets and None not in self.docs:
+            if mode == "shift":
+                self._drag = ("shift", e.x, e.y, list(self.offsets[self.page]))
+                self.canvas.configure(cursor="fleur")
+                return
+            g, which = self.geom, self.which()
+            ox, oy = g["pos"][which]                       # the page's top-left corner, in canvas pixels
+            cx = (self.canvas.canvasx(e.x) - g["left"]) / g["eff"] - ox
+            cy = (self.canvas.canvasy(e.y) - g["top"]) / g["eff"] - oy
+            sx, sy = self.scales[self.page][which]
+            if math.hypot(cx, cy) < 30:
+                self._drag = ("none",)
+                self.status.configure(text="To scale, press farther from the page's top-left corner")
+            else:                                          # remember which point of the page was grabbed
+                self._drag = ("scale", which, (ox, oy), (cx / sx, cy / sy), g)
+                self.canvas.configure(cursor="sizing")
+            return
+        self.canvas.scan_mark(e.x, e.y)
 
     def on_motion(self, e):
-        if self._drag:
-            x0, y0, (bx, by) = self._drag
-            k = 72 / PREVIEW_DPI / self.eff * self.sign()
-            self.set_shift(bx + (e.x - x0) * k, by + (e.y - y0) * k)
-        else:
+        d = self._drag
+        if d is None:
             self.canvas.scan_dragto(e.x, e.y, gain=1)
+        elif d[0] == "shift":
+            _, x0, y0, (bx, by) = d
+            k = self.sign() / self.eff
+            self.set_shift(bx + (e.x - x0) * k, by + (e.y - y0) * k)
+        elif d[0] == "scale":       # the grabbed point follows the pointer; the top-left corner stays
+            _, which, (ox, oy), (ux, uy), g = d
+            tx = (self.canvas.canvasx(e.x) - g["left"]) / g["eff"] - ox
+            ty = (self.canvas.canvasy(e.y) - g["top"]) / g["eff"] - oy
+            sx0, sy0 = self.scales[self.page][which]
+            if self.link.get():
+                sx = sy = (tx * ux + ty * uy) / (ux * ux + uy * uy)
+            else:
+                sx = tx / ux if abs(ux) > 8 else sx0
+                sy = ty / uy if abs(uy) > 8 else sy0
+            self.set_scale(which, sx, sy)
 
     def on_release(self):
         self._drag = None
@@ -599,8 +980,9 @@ class App:
             return
         self.export_q = queue.Queue()
         self.update_controls()
-        args = (self.paths[0], self.paths[1], [tuple(o) for o in self.offsets], int(self.dpi.get()),
-                self.only_changed.get(), out, self.export_q.put)
+        args = (self.exe, self.render_paths[0], self.render_paths[1], self.paths[0], self.paths[1],
+                [tuple(o) for o in self.offsets], [tuple(map(tuple, sc)) for sc in self.scales],
+                int(self.dpi.get()), self.only_changed.get(), out, self.export_q.put)
         threading.Thread(target=export_pdf, args=args, daemon=True).start()
         self.root.after(80, self.poll_export)
 
